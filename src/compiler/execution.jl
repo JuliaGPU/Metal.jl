@@ -7,7 +7,7 @@ export @metal, metalcall
 
 const MACRO_KWARGS = [:launch]
 const COMPILER_KWARGS = [:kernel, :name, :fastmath, :always_inline, :debug_level, :opt_level, :macos, :air, :metal, :gpufamily, :minthreads, :maxthreads]
-const LAUNCH_KWARGS = [:groups, :threads, :queue, :submit]
+const LAUNCH_KWARGS = [:groups, :threads, :queue, :submit, :shmem]
 
 """
     @metal [kwargs...] f(args...)
@@ -33,6 +33,9 @@ process, the kernel has to check bounds itself, e.g., `i <= length(a) || return`
   and check its `maxthreads` (see [`HostKernel`](@ref)).
 - `groups` (default `1`): the number of threadgroups in the grid, an integer or a tuple of
   up to three integers.
+- `shmem` (default `0`): the length in bytes of the dynamic threadgroup memory, which the
+  kernel accesses with `MtlDynamicThreadGroupArray`. An integer, or a tuple with a
+  length for each dynamic threadgroup array, in order.
 - `queue`: the command queue to submit to, instead of the task's [`global_queue`](@ref).
 - `submit` (default `false`): submit the queue's pending work right after this launch,
   instead of when the batch is full or the queue is synchronized.
@@ -800,10 +803,12 @@ compiled for. The keyword arguments are the launch keywords of [`@metal`](@ref).
 # than for the type of every kernel the user defines
 Base.@nospecializeinfer function launch_kernel(@nospecialize(kernel::HostKernel),
                                                @nospecialize(args::Tuple); groups=1,
-                                               threads=1, queue=nothing, submit::Bool=false)
+                                               threads=1, @nospecialize(shmem=0),
+                                               queue=nothing, submit::Bool=false)
     gs, ts = MTLSize(groups), MTLSize(threads)
+    tgmem = threadgroup_memory_lengths(shmem)
     while true
-        conflict = try_launch(kernel, queue, gs, ts, args, submit)
+        conflict = try_launch(kernel, queue, gs, ts, args, submit, tgmem)
         conflict === nothing && return
         synchronize(conflict)
     end
@@ -811,11 +816,16 @@ end
 
 Base.@nospecializeinfer function try_launch(@nospecialize(kernel::HostKernel), @nospecialize(queue),
                                             gs::MTLSize, ts::MTLSize,
-                                            @nospecialize(args::Tuple), submit::Bool)
+                                            @nospecialize(args::Tuple), submit::Bool,
+                                            @nospecialize(tgmem::Tuple))
     @signpost_interval log=log_tracing() start=launch_message(kernel, gs, ts) stop="" "Launch" begin
-        launch_with_queue(kernel, queue, gs, ts, args, submit)
+        launch_with_queue(kernel, queue, gs, ts, args, submit, tgmem)
     end
 end
+
+# the lengths of the dynamic threadgroup memory, from the `shmem` launch keyword
+threadgroup_memory_lengths(len::Integer) = len == 0 ? () : (Int(len),)
+threadgroup_memory_lengths(lens::Tuple) = map(Int, lens)
 
 # the pipeline is labelled with the kernel's Julia signature by `link_pipeline`
 Base.@nospecializeinfer function launch_message(@nospecialize(kernel::HostKernel),
@@ -835,16 +845,16 @@ size_string(sz::MTLSize) =
 
 Base.@nospecializeinfer @inline function launch_with_queue(
         @nospecialize(kernel::HostKernel), ::Nothing, gs::MTLSize, ts::MTLSize,
-        @nospecialize(args::Tuple), submit::Bool)
-    launch(kernel, gs, ts, global_queue(device()), args, submit)
+        @nospecialize(args::Tuple), submit::Bool, @nospecialize(tgmem::Tuple))
+    launch(kernel, gs, ts, global_queue(device()), args, submit, tgmem)
 end
 
 Base.@nospecializeinfer @inline function launch_with_queue(
         @nospecialize(kernel::HostKernel), queue, gs::MTLSize, ts::MTLSize,
-        @nospecialize(args::Tuple), submit::Bool)
+        @nospecialize(args::Tuple), submit::Bool, @nospecialize(tgmem::Tuple))
     # (asserting the queue type keeps inference from specializing the launch path on an
     #  abstract queue type)
-    launch(kernel, gs, ts, batched_queue(queue)::ConcreteBatchedQueue, args, submit)
+    launch(kernel, gs, ts, batched_queue(queue)::ConcreteBatchedQueue, args, submit, tgmem)
 end
 
 Base.@nospecializeinfer function kernel_operation(@nospecialize(kernel::HostKernel),
@@ -859,7 +869,8 @@ end
 # critical, so it doesn't need a Metal 4 implementation of its own.
 Base.@nospecializeinfer function launch_logging!(
         @nospecialize(kernel::HostKernel), gs::MTLSize, ts::MTLSize,
-        bq::BatchedCommandQueue, @nospecialize(args::Tuple), kernel_state, buf, exc)
+        bq::BatchedCommandQueue, @nospecialize(args::Tuple), @nospecialize(tgmem::Tuple),
+        kernel_state, buf, exc)
     flush!(bq)
     queue = bq.queue
 
@@ -906,6 +917,7 @@ Base.@nospecializeinfer function launch_logging!(
                 reloc === nothing || MTL.use!(cce, reloc, MTL.ReadUsage)
             end
             bind_arguments!(cce, bq, kernel, kernel_state, args)
+            isempty(tgmem) || bind_threadgroup_memory!(cce, tgmem)
             dispatch!(cce, kernel.pipeline, gs, ts)
         catch err
             err isa OwnershipConflict && return err.managed
@@ -926,8 +938,15 @@ end
 
 Base.@nospecializeinfer function launch(
         @nospecialize(kernel::HostKernel), gs::MTLSize, ts::MTLSize,
-        bq::BatchedCommandQueue, @nospecialize(args::Tuple), submit::Bool)
-    check_launch(gs, ts, kernel.reqthreads, kernel.maxthreads, kernel.tgmem)
+        bq::BatchedCommandQueue, @nospecialize(args::Tuple), submit::Bool,
+        @nospecialize(tgmem::Tuple))
+    total_tgmem = kernel.tgmem
+    for len in tgmem
+        len >= 0 ||
+            throw(ArgumentError("Threadgroup memory lengths must be non-negative, got $len"))
+        total_tgmem += len
+    end
+    check_launch(gs, ts, kernel.reqthreads, kernel.maxthreads, total_tgmem)
     dev = kernel.device
 
     buf, buf_addr = malloc_buffer_and_gpu_address(dev)
@@ -936,7 +955,7 @@ Base.@nospecializeinfer function launch(
     state = make_kernel_state(kernel, buf_addr, exc_addr, launch_seed(kernel))
 
     if kernel.loggingEnabled
-        return launch_logging!(kernel, gs, ts, bq, args, state, buf, exc)
+        return launch_logging!(kernel, gs, ts, bq, args, tgmem, state, buf, exc)
     end
 
     # The kernel state holds GPU addresses to per-device scratch buffers (malloc bump
@@ -951,7 +970,7 @@ Base.@nospecializeinfer function launch(
     end
 
     op = MTL.profile_metadata[] === nothing ? nothing : kernel_operation(kernel, gs, ts)
-    submit_launch!(kernel.pipeline, gs, ts, bq, kernel, state, kernel.source, args, (),
+    submit_launch!(kernel.pipeline, gs, ts, bq, kernel, state, kernel.source, args, tgmem,
                    resources, op, submit)
 end
 
