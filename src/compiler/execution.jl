@@ -823,9 +823,10 @@ Base.@nospecializeinfer function try_launch(@nospecialize(kernel::HostKernel), @
     end
 end
 
-# the lengths of the dynamic threadgroup memory, from the `shmem` launch keyword
-threadgroup_memory_lengths(len::Integer) = len == 0 ? () : (Int(len),)
-threadgroup_memory_lengths(lens::Tuple) = map(Int, lens)
+# the lengths of the dynamic threadgroup memory, from the `shmem` launch keyword, rounded up
+# to the multiple of 16 bytes that Metal requires
+threadgroup_memory_lengths(len::Integer) = len == 0 ? () : (cld(Int(len), 16) * 16,)
+threadgroup_memory_lengths(lens::Tuple) = map(len -> cld(Int(len), 16) * 16, lens)
 
 # the pipeline is labelled with the kernel's Julia signature by `link_pipeline`
 Base.@nospecializeinfer function launch_message(@nospecialize(kernel::HostKernel),
