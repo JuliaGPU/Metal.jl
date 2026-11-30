@@ -97,8 +97,9 @@ Compute `C = α * opA(A) * opB(B) + β * C`, where `opA` and `opB` are the ident
 `transpose` (`'T'`) or `adjoint` (`'C'`), as selected by `tA` and `tB`.
 
 `A`, `B` and `C` are `MtlArray` matrices, or 3D arrays holding equally many matrices along
-the last dimension, which are multiplied pairwise. `A` and `B` have the same element type,
-which together with that of `C` is one of the combinations in
+the last dimension, which are multiplied pairwise. A 3D `A` or `B` may also hold a single
+matrix, which is then multiplied with every matrix of the other. `A` and `B` have the same
+element type, which together with that of `C` is one of the combinations in
 `MPSGraphs.MPSGRAPH_VALID_MATMUL_TYPES`; integer inputs are multiplied in the output
 type. `α` and `β` are converted to the element types of `A` and `C`. As with BLAS, `C` is
 not read when `β` is zero. `C` must not overlap `A` or `B`.
@@ -127,7 +128,11 @@ function unsupported(::typeof(matmul!), C, A, B, alpha::Number=true, beta::Numbe
         return ArgumentError("MPSGraph matmul requires matrices or 3D arrays of matrices, got $(ndims(C))D, $(ndims(A))D and $(ndims(B))D arrays")
     m, k = tA == 'N' ? (size(A, 1), size(A, 2)) : (size(A, 2), size(A, 1))
     kB, n = tB == 'N' ? (size(B, 1), size(B, 2)) : (size(B, 2), size(B, 1))
-    k == kB && size(C, 1) == m && size(C, 2) == n && size(A, 3) == size(B, 3) == size(C, 3) ||
+    # a single matrix in A or B broadcasts over the matrices of the other
+    batchA, batchB, batchC = size(A, 3), size(B, 3), size(C, 3)
+    batches_match = batchA == batchB ? batchC == batchA :
+                    (batchA == 1 && batchC == batchB) || (batchB == 1 && batchC == batchA)
+    k == kB && size(C, 1) == m && size(C, 2) == n && batches_match ||
         return DimensionMismatch("cannot multiply arrays of size $(size(A)) ('$tA') and $(size(B)) ('$tB') into one of size $(size(C))")
     return nothing
 end

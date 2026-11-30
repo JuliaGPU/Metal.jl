@@ -89,6 +89,53 @@ end
     end
 end
 
+@testset "batched matrix matrix multiplication with a single-matrix operand" begin
+    M = 8
+    N = 7
+    P = 9
+    batch_size = 3
+
+    getsizes(_tA, _tB) = (_tA == 'N' ? (M, N) : (N, M)), (_tB == 'N' ? (N, P) : (P, N)), (M, P)
+
+    @testset "$(input_jl_type) => $accum_jl_type" for (input_jl_type, accum_jl_type) in MPSGraphs.MPSGRAPH_VALID_MATMUL_TYPES
+        alpha = alphabeta(input_jl_type)
+        beta  = alphabeta(accum_jl_type)
+
+        @testset "$fA, $fB, batches $batch_a and $batch_b" for (fA,tA) in FCs, (fB,tB) in FCs,
+                (batch_a, batch_b) in ((batch_size, 1), (1, batch_size))
+            (rows_a, cols_a), (rows_b, cols_b), (rows_c, cols_c) = getsizes(tA, tB)
+
+            arr_a = rand(input_jl_type, (rows_a, cols_a, batch_a))
+            arr_b = rand(input_jl_type, (rows_b, cols_b, batch_b))
+            arr_c = rand(accum_jl_type, (rows_c, cols_c, batch_size))
+
+            buf_a = MtlArray{input_jl_type}(arr_a)
+            buf_b = MtlArray{input_jl_type}(arr_b)
+            buf_c = MtlArray{accum_jl_type}(arr_c)
+            truth_c = zeros(accum_jl_type, (rows_c, cols_c, batch_size))
+            for i in 1:batch_size
+                # the single matrix is reused for every matrix of the other operand
+                @views truth_c[:, :, i] = (alpha .* accum_jl_type.(fA(arr_a[:, :, min(i, batch_a)]))) * accum_jl_type.(fB(arr_b[:, :, min(i, batch_b)])) .+ (beta .* arr_c[:, :, i])
+            end
+
+            @test MPSGraphs.supports(MPSGraphs.matmul!, buf_c, buf_a, buf_b, alpha, beta; tA, tB)
+            MPSGraphs.matmul!(buf_c, buf_a, buf_b, alpha, beta; tA, tB)
+
+            @test Array(buf_c) ≈ truth_c
+        end
+    end
+
+    # β = 0 doesn't read C, so the product alone has to span the batch
+    a = rand(Float32, M, N, 1)
+    b = rand(Float32, N, P, batch_size)
+    c = MtlArray(fill(NaN32, M, P, batch_size))
+    MPSGraphs.matmul!(c, MtlArray(a), MtlArray(b))
+    @test Array(c) ≈ stack(a[:, :, 1] * b[:, :, i] for i in 1:batch_size)
+    fill!(c, NaN32)
+    MPSGraphs.matmul!(c, MtlArray(permutedims(a, (2, 1, 3))), MtlArray(permutedims(b, (2, 1, 3))); tA='T', tB='T')
+    @test Array(c) ≈ stack(a[:, :, 1] * b[:, :, i] for i in 1:batch_size)
+end
+
 @testset "mixed-precision matrix vector multiplication" begin
     N = 10
     rows = N
@@ -140,6 +187,11 @@ end
             (similar(C, Int32), MtlArray(rand(Int32, 4, 3)), MtlArray(rand(Int32, 3, 5)), (;), ArgumentError),
             (C, A, MtlArray(rand(Float16, 3, 5)), (;), ArgumentError),
             (MtlArray(rand(Float32, 4, 5, 2)), A, B, (;), ArgumentError),
+            # batches only broadcast from a single matrix, and C holds the whole batch
+            (similar(C, 4, 5, 3), similar(A, 4, 3, 3), similar(B, 3, 5, 2), (;), DimensionMismatch),
+            (similar(C, 4, 5, 2), similar(A, 4, 3, 3), similar(B, 3, 5, 1), (;), DimensionMismatch),
+            (similar(C, 4, 5, 1), similar(A, 4, 3, 3), similar(B, 3, 5, 1), (;), DimensionMismatch),
+            (similar(C, 4, 5, 3), similar(A, 4, 3, 1), similar(B, 3, 5, 1), (;), DimensionMismatch),
         )
         @test !MPSGraphs.supports(MPSGraphs.matmul!, C_, A_, B_; kwargs...)
         @test_throws E MPSGraphs.matmul!(C_, A_, B_; kwargs...)
@@ -151,6 +203,15 @@ end
     @test Array(C) ≈ 2 .* C_host
     MPSGraphs.matmul!(C, similar(A, 4, 0), similar(B, 0, 5))
     @test all(iszero, Array(C))
+
+    # ... as does an empty inner dimension of a single matrix, while an empty batch is a no-op
+    C3 = MtlArray(rand(Float32, 4, 5, 3))
+    C3_host = Array(C3)
+    @test MPSGraphs.supports(MPSGraphs.matmul!, C3, similar(A, 4, 0, 1), similar(B, 0, 5, 3))
+    MPSGraphs.matmul!(C3, similar(A, 4, 0, 1), similar(B, 0, 5, 3), true, 2f0)
+    @test Array(C3) ≈ 2 .* C3_host
+    C0 = similar(C, 4, 5, 0)
+    @test MPSGraphs.matmul!(C0, similar(A, 4, 3, 1), similar(B, 3, 5, 0)) === C0
 
     y = MtlArray(rand(Float32, 4))
     @test !MPSGraphs.supports(MPSGraphs.matvecmul!, y, A, MtlArray(rand(Float32, 4)))
