@@ -612,7 +612,7 @@ end
 
 """
     Metal.gemm_tensor!(C, A, B, α=true, β=false, cA='N', cB='N'; tile_m=0, tile_n=0,
-                       relaxed=false)
+                       splits=0, relaxed=false)
 
 Compute `C = α·op(A)·op(B) + β·C` via `tensor_ops::matmul2d`, one simdgroup per
 `tile_m × tile_n` tile of `C` (Metal 4 only). The operands must be nonempty and conform;
@@ -624,15 +624,19 @@ with few tiles is split into slices (see `gemm_tensor_splits`). The product, or 
 products of the slices, then go to a workspace that a second kernel adds up, scales and
 combines with `C`.
 `tile_*=0` selects the tiles by the rule in `gemm_tensor_tiles`; pass explicit ones to tune. Tiles
-must be multiples of 8, and at least one of them a multiple of 16. `relaxed=true` lets
+must be multiples of 8, and at least one of them a multiple of 16. `splits=0` likewise selects
+the number of slices by the rule in `gemm_tensor_splits`; an explicit one is only limited by
+the length of the contraction, not by the size of the workspace. `relaxed=true` lets
 matmul2d reduce the precision of `Float32` operands, see [`Metal.matmul_precision`](@ref).
 """
 function gemm_tensor!(C::MtlMatrixOperand, A::MtlMatrixOperand, B::MtlMatrixOperand,
                       alpha::Number = true, beta::Number = false,
                       cA::Char = 'N', cB::Char = 'N';
-                      tile_m::Integer = 0, tile_n::Integer = 0, relaxed::Bool = false)
+                      tile_m::Integer = 0, tile_n::Integer = 0, splits::Integer = 0,
+                      relaxed::Bool = false)
     M, N = size(C)
     K = contraction_length(cA, A)
+    splits >= 0 || throw(ArgumentError("the number of slices can't be negative; got $splits"))
     tile_m >= 0 && tile_n >= 0 && tile_m % 8 == 0 && tile_n % 8 == 0 &&
         (tile_m == 0 || tile_n == 0 || tile_m % 16 == 0 || tile_n % 16 == 0) ||
         throw(ArgumentError("matmul2d tiles must be multiples of 8, one of them of 16; got $tile_m×$tile_n"))
@@ -648,7 +652,7 @@ function gemm_tensor!(C::MtlMatrixOperand, A::MtlMatrixOperand, B::MtlMatrixOper
     plan = gemm_tensor_plan(M, N, K; family = gemm_tensor_family(), tier = gemm_tensor_tier(),
                             cores = gemm_tensor_cores(),
                             narrow = max(sizeof(eltype(A)), sizeof(eltype(B))) <= 2, trA,
-                            relaxed, tile_m, tile_n)
+                            relaxed, tile_m, tile_n, splits)
 
     # What the kernel does with the product, see `gemm_tensor_tile!`. matmul2d can't scale,
     # but it does all there is to do for α = 1 with β = 0 or 1; otherwise α and β are applied
@@ -744,10 +748,11 @@ end
 # last slice takes what remains, so there can be fewer of them than `gemm_tensor_splits` asks
 # for. `trA` says that A is read transposed, as `gemm_tensor!` prepared it, and `relaxed` that
 # the operands are `Float32` ones that matmul2d may round; a `tile_m` or `tile_n` of 0 is
-# selected by `gemm_tensor_tiles`, for the GPU's `family` and `tier`.
+# selected by `gemm_tensor_tiles`, for the GPU's `family` and `tier`, and `splits` of 0 by
+# `gemm_tensor_splits`.
 function gemm_tensor_plan(M::Integer, N::Integer, K::Integer; family::Integer,
                           tier::Char, cores::Integer, narrow::Bool, trA::Bool, relaxed::Bool = false,
-                          tile_m::Integer = 0, tile_n::Integer = 0)
+                          tile_m::Integer = 0, tile_n::Integer = 0, splits::Integer = 0)
     if tile_m == 0 || tile_n == 0
         auto_m, auto_n = gemm_tensor_tiles(M, N; family, tier, transA = trA, narrow, relaxed)
         # next to an explicit tile of 8, the selected one needs to be a multiple of 16, and
@@ -764,8 +769,10 @@ function gemm_tensor_plan(M::Integer, N::Integer, K::Integer; family::Integer,
     end
     groups = (cld(M, tile_m * GEMM_TENSOR_WM), cld(N, tile_n * GEMM_TENSOR_WN))
     # (relaxed `Float32` operands are multiplied like 2-byte ones, see `gemm_tensor_splits`)
-    splits = gemm_tensor_splits(M, N, K, prod(groups); cores,
-                                narrow = narrow || relaxed && family >= 10)
+    if splits == 0
+        splits = gemm_tensor_splits(M, N, K, prod(groups); cores,
+                                    narrow = narrow || relaxed && family >= 10)
+    end
     ks = splits == 1 ? K : cld(cld(K, splits), GEMM_TENSOR_SPLIT_K) * GEMM_TENSOR_SPLIT_K
     return (; tile = (tile_m, tile_n), groups, ks, slices = cld(K, ks))
 end

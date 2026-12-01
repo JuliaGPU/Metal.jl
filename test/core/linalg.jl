@@ -1133,6 +1133,11 @@ end
             @test plan(4096, 8, 64; family = 8, tier = 'c', relaxed = true).tile == (16, 8)
             # with only one of the tiles given, the other is selected to go with it
             @test plan(300, 40, 64; tile_m = 64) == (; tile = (64, 32), groups = (3, 1), ks = 64, slices = 1)
+            # an explicit number of slices replaces the selected one, whatever the workspace
+            # takes; slices are a multiple of 32 long, so a short contraction has fewer
+            @test plan(4096, 4096, 4096; splits = 4)[(:ks, :slices)] == (; ks = 1024, slices = 4)
+            @test plan(64, 64, 65536; splits = 1)[(:ks, :slices)] == (; ks = 65536, slices = 1)
+            @test plan(64, 64, 100; splits = 8)[(:ks, :slices)] == (; ks = 32, slices = 4)
             # slices are a multiple of 32 long, of which the last takes what remains: 2 of 544
             # and 481
             @test plan(1, 1, 1025; narrow = true) == (; tile = (64, 16), groups = (1, 1), ks = 544, slices = 2)
@@ -1435,6 +1440,12 @@ end
                 C2 = MtlArray(zeros(Float32, M, N))
                 Metal.gemm_tensor!(C2, A, B)
                 @test Array(C2) == Array(C)
+                # an explicit number of slices: three of them, or none, which writes to C
+                @test Metal.@allocated(Metal.gemm_tensor!(C2, A, B; splits = 3)) == sizeof(Float32) * M * N * 3
+                @test isapprox(Array(C2), Array(A) * Array(B); rtol=1f-5)
+                @test Metal.@allocated(Metal.gemm_tensor!(C2, A, B; splits = 1)) == 0
+                @test isapprox(Array(C2), Array(A) * Array(B); rtol=1f-5)
+                @test_throws ArgumentError Metal.gemm_tensor!(C2, A, B; splits = -1)
                 # the slices of a relaxed product are relaxed too: with signed inputs, its
                 # error against a Float64 product exceeds that of a full-precision one on the
                 # M5 and later
