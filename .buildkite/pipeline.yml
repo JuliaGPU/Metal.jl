@@ -1,3 +1,7 @@
+# Pull requests from forks are built from a `ci/pr-<N>` branch once a maintainer has approved
+# their commit (see .github/workflows/BuildkiteRelay.yml); those builds count as pull
+# requests below.
+#
 # Commit message tags select what to run: `[only X]` runs only the listed steps, `[skip X]`
 # skips them, where X is a comma-separated list of: `tests` (everything but benchmarks),
 # `julia` (released Julia versions), `nightly`, `special`, `validation`, `benchmarks`. To limit
@@ -53,7 +57,7 @@ steps:
         if: |
           build.message !~ /\[skip [^\]]*(tests|julia)/ &&
           (build.message =~ /\[only [^\]]*(tests|julia)/ ||
-           build.message !~ /\[only / && build.pull_request.id == null)
+           build.message !~ /\[only / && build.pull_request.id == null && build.branch !~ /^ci\/pr-/)
         matrix:
           setup:
             julia:
@@ -65,7 +69,7 @@ steps:
         if: |
           build.message !~ /\[skip [^\]]*(tests|nightly)/ &&
           (build.message =~ /\[only [^\]]*(tests|nightly)/ ||
-           build.message !~ /\[only / && build.pull_request.id == null)
+           build.message !~ /\[only / && build.pull_request.id == null && build.branch !~ /^ci\/pr-/)
         soft_fail: true
         matrix:
           setup:
