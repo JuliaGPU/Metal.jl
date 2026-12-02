@@ -189,6 +189,12 @@ end
     bar(a) = @metal kernel(a)
     @inferred bar(MtlArray([1]))
 
+    # also with 32 or more arguments, where `map` over a tuple isn't inferred. Metal binds
+    # at most 31 buffers, so most of these have to be ghosts, which aren't passed.
+    many(args...) = return
+    baz(args) = @metal many(args...)
+    @inferred baz((MtlArray([1]), ntuple(_ -> nothing, 39)...))
+
     # keyword-argument handling relies on concrete evaluation of helpers that grow
     # arrays, which our overlays of error paths must not inhibit
     function range_kernel(a)

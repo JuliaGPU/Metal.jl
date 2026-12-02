@@ -133,8 +133,8 @@ macro metal(ex...)
             $f_var = $f
             GC.@preserve $(vars...) $f_var begin
                 $kernel_f = $mtlconvert($f_var)
-                $kernel_args = map($mtlconvert, ($(var_exprs...),))
-                $kernel_tt = Tuple{map(Core.Typeof, $kernel_args)...}
+                $kernel_args = $convert_arguments(($(var_exprs...),))
+                $kernel_tt = $argument_types($kernel_args)
                 $kernel = $mtlfunction($kernel_f, $kernel_tt;
                                        source=$f_var, $(compiler_kwargs...))
                 if $launch
@@ -253,6 +253,13 @@ To convert the fields of your own types, don't add methods to this function, but
 which all JuliaGPU back-ends share.
 """
 mtlconvert(arg, cce=nothing, queue=nothing) = adapt(Adaptor(cce, queue), arg)
+
+# `map(mtlconvert, args)` and `Tuple{map(Core.Typeof, args)...}`, unrolled: `map` over a
+# tuple of 32 or more elements isn't inferred, so `@metal` would dispatch at run time
+@inline @generated convert_arguments(args::Tuple) =
+    :(($((:(mtlconvert(args[$i])) for i in 1:fieldcount(args))...),))
+@inline @generated argument_types(args::Tuple) =
+    :(Tuple{$((:(Core.Typeof(args[$i])) for i in 1:fieldcount(args))...)})
 
 
 ## low-level kernel launch
