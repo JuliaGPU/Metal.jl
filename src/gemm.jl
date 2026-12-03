@@ -514,7 +514,7 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
                            narrow::Bool = false, transA::Bool = false, relaxed::Bool = false)
     few_rows = M <= 256 && N >= 4M
     few_cols = N <= 256 && M >= 4N
-    if (family == 7 || family == 8) && tier != 'g'
+    if (family == 7 || family == 8) && tier ∉ ('p', 'g')
         M <= 8 && return (8, 16)
         tm = M * N >= 512 * 512 && M >= 64 ? 32 : 16
         tn = M * N >= 2048 * 2048 && N >= 64 ? 32 : N <= 8 ? 8 : 16
