@@ -213,11 +213,11 @@ julia> Random.seed!(Metal.default_rng(), 1);
 julia> Metal.rand(2)
 2-element MtlVector{Float32, Metal.SharedStorage}:
  0.67199826
- 0.87411195
+ 0.8741119
 
 julia> rand!(Metal.zeros(Float32, 2))
 2-element MtlVector{Float32, Metal.SharedStorage}:
- 0.23174448
+ 0.23174447
  0.9386339
 ```
 

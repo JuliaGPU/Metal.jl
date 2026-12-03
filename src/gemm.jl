@@ -514,7 +514,7 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
                            narrow::Bool = false, transA::Bool = false, relaxed::Bool = false)
     few_rows = M <= 256 && N >= 4M
     few_cols = N <= 256 && M >= 4N
-    if (family == 7 || family == 8) && tier != 'g'
+    if (family == 7 || family == 8) && tier ∉ ('p', 'g')
         M <= 8 && return (8, 16)
         tm = M * N >= 512 * 512 && M >= 64 ? 32 : 16
         tn = M * N >= 2048 * 2048 && N >= 64 ? 32 : N <= 8 ? 8 : 16
@@ -813,9 +813,6 @@ end
 # A[i, k] for the `R` rows i0+1:i0+R of column k, at `base = i0 + k·ld`
 @inline gemv_rows(A, base, ::Val{R}) where {R} =
     ntuple(j -> Float32(@inbounds A[base + j]), Val(R))
-# the same for the first `n < R` of them, zero for the rest
-@inline gemv_rows(A, base, n, ::Val{R}) where {R} =
-    ntuple(j -> j <= n ? Float32(@inbounds A[base + j]) : 0.0f0, Val(R))
 @inline gemv_axpy(acc, a, xk, ::Val{R}) where {R} =
     ntuple(j -> muladd(a[j], xk, acc[j]), Val(R))
 @inline gemv_axpy(acc, as, xs, ::Val{R}, ::Val{0}) where {R} = acc
@@ -839,18 +836,22 @@ end
 # `y = α·A·x + β·y`, where y[i] = Σ_k A[i, k]·x[k] runs down the columns of A. Every thread
 # accumulates `R` consecutive rows, so a simdgroup reads a contiguous stretch of 32·R
 # elements of a column at a time. The `KT` simdgroups of a threadgroup share its 32·R rows,
-# each taking every KT-th column, and add their partial sums in threadgroup memory.
+# each taking every KT-th column, and add their partial sums in threadgroup memory. A thread
+# with fewer than R rows left before M accumulates the last R rows of A instead, overlapping
+# its neighbour, and stores only its own: masking its loads would keep it out of the unrolled
+# loop and make it the last to finish. That takes `R <= M`.
 function gemv_n_kernel!(y, A, x, alpha::Float32, beta::Float32, M::Int32, K::Int32,
                         ld::Int32, incx::Int32, incy::Int32,
                         ::Val{R}, ::Val{KT}, ::Val{U}, ::Val{BETA}) where {R, KT, U, BETA}
     lane = Int32(thread_index_in_simdgroup()) - Int32(1)
     sg = Int32(simdgroup_index_in_threadgroup()) - Int32(1)
     tg0 = (Int32(threadgroup_position_in_grid().x) - Int32(1)) * Int32(32 * R)
-    r0 = tg0 + lane * Int32(R)
+    own0 = tg0 + lane * Int32(R)        # the first of this thread's rows
+    r0 = min(own0, M - Int32(R))        # the first row it accumulates
 
     acc = ntuple(_ -> 0.0f0, Val(R))
     k = sg
-    if r0 + Int32(R) <= M
+    if own0 < M
         while k + Int32((U - 1) * KT) < K
             acc = gemv_n_steps(acc, A, x, r0, k, ld, incx, Val(KT), Val(R), Val(U))
             k += Int32(U * KT)
@@ -860,33 +861,33 @@ function gemv_n_kernel!(y, A, x, alpha::Float32, beta::Float32, M::Int32, K::Int
             acc = gemv_axpy(acc, gemv_rows(A, r0 + k * ld, Val(R)), xk, Val(R))
             k += Int32(KT)
         end
-    elseif r0 < M
-        while k < K
-            xk = Float32(@inbounds x[k * incx + Int32(1)])
-            acc = gemv_axpy(acc, gemv_rows(A, r0 + k * ld, M - r0, Val(R)), xk, Val(R))
-            k += Int32(KT)
-        end
     end
 
+    # rows r0:r0+R-1 end before M, and the thread's own are those from own0 on
     if KT == 1
         for j in 1:R
             i = r0 + Int32(j - 1)
-            i < M && gemv_store!(y, i, incy, acc[j], alpha, beta, Val(BETA))
+            i >= own0 && gemv_store!(y, i, incy, acc[j], alpha, beta, Val(BETA))
         end
     else
         partial = MtlThreadGroupArray(Float32, (32 * R, KT))
         for j in 1:R
-            @inbounds partial[lane * Int32(R) + Int32(j), sg + Int32(1)] = acc[j]
+            i = r0 + Int32(j - 1)
+            if i >= own0
+                @inbounds partial[i - tg0 + Int32(1), sg + Int32(1)] = acc[j]
+            end
         end
         threadgroup_barrier(MemoryFlagThreadGroup)
         t = sg * Int32(32) + lane
         while t < Int32(32 * R)
-            v = 0.0f0
-            for q in 1:KT
-                v += @inbounds partial[t + Int32(1), q]
-            end
             i = tg0 + t
-            i < M && gemv_store!(y, i, incy, v, alpha, beta, Val(BETA))
+            if i < M        # the rows past M have no partial sums
+                v = 0.0f0
+                for q in 1:KT
+                    v += @inbounds partial[t + Int32(1), q]
+                end
+                gemv_store!(y, i, incy, v, alpha, beta, Val(BETA))
+            end
             t += Int32(32 * KT)
         end
     end
