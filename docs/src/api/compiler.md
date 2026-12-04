@@ -28,6 +28,13 @@ Metal.KernelState
 Metal.kernel_resources
 ```
 
+Packages that have to intercept a launch as a whole, such as rules for automatic
+differentiation, can do so on the function that `@metal` calls:
+
+```@docs
+Metal.kernel_pipeline
+```
+
 ## Extending the compiler
 
 Packages can compile functions of their own kind with Metal.jl's device library, e.g. the
