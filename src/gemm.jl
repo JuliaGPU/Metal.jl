@@ -634,8 +634,8 @@ Compute `C = α·op(A)·op(B) + β·C` via `tensor_ops::matmul2d`, one simdgroup
 callers must check [`Metal.supports_tensor_matmul`](@ref) first. Matrices, and views with contiguous columns in
 increasing order, are read in place, also when transposed; other operands are packed into
 dense copies first. `α` and `β` are applied by the kernel that computes the product, unless
-`C` can't be written in place or the contraction is split: a long contraction of a product
-with few tiles is split into slices (see `gemm_tensor_splits`). The product, or the partial
+`C` can't be written in place or the contraction is split: a long contraction is split into
+slices for most products (see `gemm_tensor_splits`). The product, or the partial
 products of the slices, then go to a workspace that a second kernel adds up, scales and
 combines with `C`.
 `tile_*=0` selects the tiles by the rule in `gemm_tensor_tiles`; pass explicit ones to tune. Tiles
@@ -726,8 +726,8 @@ end
 const GEMM_TENSOR_SPLIT_K = 32
 
 # The number of slices to split a contraction of length `K` into, for a product whose tile
-# decomposition gives `groups` threadgroups, on a GPU with `cores` cores; 1 to not split it.
-# `narrow` says that both inputs take at most 2 bytes per element.
+# decomposition gives `groups` threadgroups, on a GPU of Apple family `family` with `cores`
+# cores; 1 to not split it. `narrow` says that both inputs take at most 2 bytes per element.
 #
 # A product is split into as many slices as keep the threadgroups of all of them within five
 # per GPU core, with slices of at least 512 (but the last, which takes what remains), at most
@@ -739,21 +739,40 @@ const GEMM_TENSOR_SPLIT_K = 32
 # M3 Pro, 333×222×15000 (42 threadgroups) takes 0.81 ms, 1.16-1.25 ms in 2-4 slices, and
 # 0.75 ms in 8.
 #
-# Products with a 4-byte input, of 512² to 1024² elements, with a contraction of at least
-# 8192 are split into slices of about 2048 (or longer ones, to keep the workspace within its
-# bound), even when they have enough threadgroups. All of the M1, M2, M3 Pro and M6 multiply
-# such contractions more slowly per element than shorter ones: e.g. `Float32` 512×512×16384
-# runs in 6.1 ms instead of 8.2 on the M1, 3.5 instead of 7.3 on the M2, 2.3 instead of 3.7
-# on the M3 Pro, and 2.0 instead of 5.1 on the M6. Smaller products, and ones with 2-byte
-# inputs, don't gain consistently, and larger ones (e.g. 2048×1024×4096) lose. Neither do
-# relaxed `Float32` products on the M6, which matmul2d multiplies like 2-byte ones: 512×512×16384
-# takes 1.1 ms unsplit and 1.3 in slices of 2048, and 1024×1024×8192 2.2 and 2.6 ms.
+# A contraction of at least 8192 is split further, even when the product has enough
+# threadgroups, as all GPUs that were measured (M1, M2, M3 Pro, M5 and M6) multiply such
+# contractions more slowly per element than shorter ones: into slices of about 2048 for
+# products with a 4-byte input, and of about 4096 for 2-byte ones on the M1 and M2 (or longer
+# ones, to stay within 32 slices and the workspace's bound). On the M2, `Float32`
+# 2048×1024×8192 takes 51 ms unsplit and 20 ms in 4 slices, and `Float16` 400×120×32768 3.2
+# and 1.6 ms in 8. On average, the products that are split like this are within 5-16% of
+# their fastest number of slices, and 1.1-1.5× off it when split for their threadgroups only.
+#
+# Not split for the length of the contraction are:
+# - products with a 4-byte input on the M1, other than ones of 512² to 1024² elements. As many
+#   are slower as are faster when split.
+# - products with a 4-byte input and few columns (up to 256, and at least 4× as many rows) on
+#   the M3 and M6, and on families that weren't measured: they are 1.4× slower on average on
+#   the M6 when split, and up to 2× on both. On the M2 and M5 they are 1.5× and 1.1× faster.
+# - 2-byte products on the M5 and M6, and relaxed `Float32` ones there, which matmul2d
+#   multiplies like 2-byte ones: a relaxed 1024×1024×8192 takes 2.2 ms unsplit on the M6, and
+#   2.6 in slices of 2048. 2-byte products weren't measured on other families.
+# - contractions below 8192, which don't gain on average.
 function gemm_tensor_splits(M::Integer, N::Integer, K::Integer, groups::Integer;
-                            cores::Integer, narrow::Bool = false)
+                            cores::Integer, family::Integer, narrow::Bool = false)
     maxsplits = min(32, (32 << 20) ÷ (4 * M * N), K ÷ 512)
     splits = clamp((5 * cores) ÷ groups, 1, max(maxsplits, 1))
-    if !narrow && 512 * 512 <= M * N <= 1024 * 1024 && K >= 8192
-        splits = max(splits, min(K ÷ 2048, maxsplits))
+    # the length of the slices of a long contraction, 0 to not split it for its length
+    few_cols = N <= 256 && M >= 4N
+    slice = if narrow
+        family == 7 || family == 8 ? 4096 : 0
+    elseif family == 7
+        512 * 512 <= M * N <= 1024 * 1024 ? 2048 : 0
+    else
+        few_cols && family != 8 && family != 10 ? 0 : 2048
+    end
+    if slice != 0 && K >= 8192
+        splits = max(splits, min(K ÷ slice, maxsplits))
     end
     return splits
 end
@@ -785,7 +804,7 @@ function gemm_tensor_plan(M::Integer, N::Integer, K::Integer; family::Integer,
     groups = (cld(M, tile_m * GEMM_TENSOR_WM), cld(N, tile_n * GEMM_TENSOR_WN))
     # (relaxed `Float32` operands are multiplied like 2-byte ones, see `gemm_tensor_splits`)
     if splits == 0
-        splits = gemm_tensor_splits(M, N, K, prod(groups); cores,
+        splits = gemm_tensor_splits(M, N, K, prod(groups); cores, family,
                                     narrow = narrow || relaxed && family >= 10)
     end
     ks = splits == 1 ? K : cld(cld(K, splits), GEMM_TENSOR_SPLIT_K) * GEMM_TENSOR_SPLIT_K
