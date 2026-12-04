@@ -25,7 +25,7 @@ const FILTER = get(ENV, "SHAPES", "")
 const VERIFY = get(ENV, "VERIFY", "1") == "1"
 const APPLE10 = Metal.gemm_tensor_family() >= 10
 
-# the GPU, as every CSV has it in its first line
+# the GPU, as `run.jl` has it in `info.txt` and every CSV in its first line
 function device_info()
     dev = Metal.device()
     return "device=$(dev.name) arch=$(dev.architecture.name) cores=$(Metal.num_gpu_cores()) " *
