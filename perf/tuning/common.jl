@@ -9,9 +9,12 @@
 #   Float64 product on the CPU: the `relerr` of its row, NaN in the other rounds, when
 #   `ENV["VERIFY"]` is 0, and for products of over 2^33 multiplications;
 # - `time_methods` warms the methods up (`warm_up`), and times them in shuffled order
-#   (`wall_ms`: the best of REPS samples of as many calls as take about 15 ms);
+#   (`wall_ms`: the best of REPS samples of as many calls as take about 15 ms), each after
+#   waiting for the machine to cool down if it has to (`cool_down`), and with the conditions
+#   that it was timed in (`conditions`), which end its row;
 # - `prune!` leaves the methods that were far behind in the first round out of the others.
 using Metal, LinearAlgebra, Printf, Statistics, Random, BFloat16s
+using ObjectiveC, ObjectiveC.Foundation
 
 const REPS = parse(Int, get(ENV, "REPS", "5"))
 const ROUNDS = parse(Int, get(ENV, "ROUNDS", "3"))
@@ -44,6 +47,49 @@ matvec_aborts(::Type{E}, M) where {E} = APPLE10 && E === Float32 && M >= 65536
 # signed values, whole ones for the integer types
 random(::Type{E}, dims) where {E} =
     E <: Integer ? E.(rand(E <: Unsigned ? (0:6) : (-3:3), dims)) : E.(rand(Float32, dims) .- 0.5f0)
+
+## conditions
+
+# The conditions that a product is timed in: the thermal state of the machine and Low Power
+# Mode, which both slow the GPU down. Every row has them as its last two columns, and nothing
+# is timed while the thermal state is serious or critical.
+
+# `NSProcessInfo.thermalState`, by name. Foundation keeps it up to date from a notification
+# that it takes on a queue of its own, so this also changes in a process without a run loop.
+function thermal_state()
+    state = @objc [NSProcessInfo()::id{NSProcessInfo} thermalState]::NSInteger
+    return get(("nominal", "fair", "serious", "critical"), state + 1, "unknown")
+end
+
+low_power() = @objc [NSProcessInfo()::id{NSProcessInfo} isLowPowerModeEnabled]::Bool
+
+conditions() = (thermal_state(), low_power())
+
+# The last two columns of a row that was timed since `before = conditions()`: the thermal
+# state, as `fair→serious` when it changed meanwhile, and whether Low Power Mode was on at
+# either end.
+function conditions(before)
+    (state0, low0), (state, low) = before, conditions()
+    return state0 == state ? state : "$state0→$state", low0 || low
+end
+
+# Waits while the thermal state is serious or critical, when the system throttles the machine,
+# and says for how long in a comment. The clocks of the GPU are down after that, so `busy`
+# is then called to bring them back up, with what is timed next (see `keep_busy`). Low Power
+# Mode doesn't pass by itself, so it is only recorded.
+function cool_down(busy)
+    hot() = thermal_state() in ("serious", "critical")
+    hot() || return
+    println("# paused at thermal state $(thermal_state())")
+    flush(stdout)
+    t0 = time()
+    while hot()
+        sleep(5)
+    end
+    println("# resumed after $(round(Int, time() - t0)) s at thermal state $(thermal_state())")
+    flush(stdout)
+    busy()
+end
 
 ## timing
 
@@ -106,18 +152,21 @@ end
 
 # Times the methods `meths` (`name => f`) of a product in shuffled order, but for those in
 # `slow`, and returns the wall time of each by its name. `sample(f)` times one and returns a
-# tuple that starts with its wall time in ms, and `emit(name, sample, err)` prints its row,
-# where `err` is what `errs` has for it (NaN if nothing). A method that fails gets an
-# `ERR,<tag(name)>,<product>,…` line with the error instead.
+# tuple that starts with its wall time in ms, and `emit(name, sample, err, conds)` prints its
+# row, where `err` is what `errs` has for it (NaN if nothing) and `conds` are the last two
+# columns (see `conditions`). A method that fails gets an `ERR,<tag(name)>,<product>,…`
+# line with the error instead.
 function time_methods(emit, meths; errs = Dict(), slow = (), sample = wall_ms, product = "", tag = string)
     warm_up(meths)
     times = Dict{Any, Float64}()
     for (name, f) in shuffle(meths)
         name in slow && continue
         try
+            cool_down(() -> keep_busy(f))
+            before = conditions()
             s = sample(f)
             times[name] = first(s)
-            emit(name, s, get(errs, name, NaN))
+            emit(name, s, get(errs, name, NaN), conditions(before))
         catch e
             println("ERR,", tag(name), ",", product, ",", replace(first(sprint(showerror, e), 200), '\n' => ' '))
         end
