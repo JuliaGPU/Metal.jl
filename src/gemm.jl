@@ -918,65 +918,73 @@ end
     return ntuple(c -> gemv_dot(acc[c], as[c], xs, Val(V)), Val(C))
 end
 
-@inline function simd_sum(v::Float32)
-    v += simd_shuffle_xor(v, 0x10)
-    v += simd_shuffle_xor(v, 0x08)
-    v += simd_shuffle_xor(v, 0x04)
-    v += simd_shuffle_xor(v, 0x02)
-    v += simd_shuffle_xor(v, 0x01)
-    return v
-end
-@inline simd_sum(acc::NTuple{C, Float32}) where {C} = ntuple(c -> simd_sum(acc[c]), Val(C))
+# The sum of a value over each run of `L` consecutive lanes of a simdgroup (a power of two),
+# in every lane of the run.
+@inline simd_sum(v::Float32, ::Val{1}) = v
+@inline simd_sum(v::Float32, ::Val{L}) where {L} =
+    simd_sum(v + simd_shuffle_xor(v, UInt8(L ÷ 2)), Val(L ÷ 2))
+@inline simd_sum(acc::NTuple{C, Float32}, runs::Val) where {C} =
+    ntuple(c -> simd_sum(acc[c], runs), Val(C))
 
 # `y = α·transpose(A)·x + β·y` for A stored as K×M, where y[j] is the dot product of column j
-# of A with x. A simdgroup computes `C` outputs; its lanes take `V` consecutive elements each,
-# so that it reads 32·V contiguous elements of each of its columns at a time, and it adds up
-# the lanes' sums with simdgroup shuffles. A threadgroup is a WC×WK grid of simdgroups: WC of
-# them for different columns, and WK splitting K between them, whose partial sums are added in
-# threadgroup memory.
+# of A with x. A thread accumulates `C` outputs, from `V` consecutive elements of x and of
+# their columns at a time. The 32 lanes of a simdgroup are `LC` runs of 32÷LC lanes: the
+# lanes of a run split K between them, so that they read a contiguous stretch of each of
+# their `C` columns at a time, and add up their sums with simdgroup shuffles; the runs lie
+# side by side across the outputs, so a simdgroup computes LC·C of them. With `LC = 1` all
+# lanes split K, which suits a long x. With a short one most of them would have no elements,
+# and more runs give them outputs instead. A threadgroup is a WC×WK grid of simdgroups: WC
+# of them for different columns, and WK splitting K between them, whose partial sums are
+# added in threadgroup memory.
 function gemv_t_kernel!(y, A, x, alpha::Float32, beta::Float32, M::Int32, K::Int32,
                         ld::Int32, incx::Int32, incy::Int32,
-                        ::Val{C}, ::Val{V}, ::Val{WC}, ::Val{WK}, ::Val{BETA}) where {C, V, WC, WK, BETA}
+                        ::Val{C}, ::Val{V}, ::Val{WC}, ::Val{WK}, ::Val{LC},
+                        ::Val{BETA}) where {C, V, WC, WK, LC, BETA}
+    LK = 32 ÷ LC        # the lanes of a run
     lane = Int32(thread_index_in_simdgroup()) - Int32(1)
     sg = Int32(simdgroup_index_in_threadgroup()) - Int32(1)
     wc = sg % Int32(WC); wk = sg ÷ Int32(WC)
-    tg0 = (Int32(threadgroup_position_in_grid().x) - Int32(1)) * Int32(WC * C)
-    j0 = tg0 + wc * Int32(C)
+    lc = lane ÷ Int32(LK); lk = lane % Int32(LK)
+    tg0 = (Int32(threadgroup_position_in_grid().x) - Int32(1)) * Int32(WC * LC * C)
+    j0 = tg0 + (wc * Int32(LC) + lc) * Int32(C)
 
     # past the last column, read the last one again rather than branch around the loads
     cbs = ntuple(c -> min(j0 + Int32(c - 1), M - Int32(1)) * ld, Val(C))
     acc = ntuple(_ -> 0.0f0, Val(C))
-    k = (wk * Int32(32) + lane) * Int32(V)
+    k = (wk * Int32(LK) + lk) * Int32(V)
     while k + Int32(V) <= K
         acc = gemv_t_step(acc, A, x, cbs, k, incx, Val(C), Val(V))
-        k += Int32(32 * V * WK)
+        k += Int32(LK * V * WK)
     end
     if k < K
         acc = gemv_t_step(acc, A, x, cbs, k, K, incx, Val(C), Val(V))
     end
-    acc = simd_sum(acc)
+    acc = simd_sum(acc, Val(LK))
 
     if WK == 1
+        # every lane of a run has its sums, and they share out the stores
         for c in 1:C
             j = j0 + Int32(c - 1)
-            lane == Int32(c - 1) && j < M && gemv_store!(y, j, incy, acc[c], alpha, beta, Val(BETA))
+            lk == Int32((c - 1) % LK) && j < M &&
+                gemv_store!(y, j, incy, acc[c], alpha, beta, Val(BETA))
         end
     else
-        partial = MtlThreadGroupArray(Float32, (WC * C, WK))
-        if lane == 0
+        partial = MtlThreadGroupArray(Float32, (WC * LC * C, WK))
+        if lk == 0
             for c in 1:C
-                @inbounds partial[wc * Int32(C) + Int32(c), wk + Int32(1)] = acc[c]
+                @inbounds partial[(wc * Int32(LC) + lc) * Int32(C) + Int32(c), wk + Int32(1)] = acc[c]
             end
         end
         threadgroup_barrier(MemoryFlagThreadGroup)
         t = sg * Int32(32) + lane
-        if t < Int32(WC * C)
+        while t < Int32(WC * LC * C)
             v = 0.0f0
             for q in 1:WK
                 v += @inbounds partial[t + Int32(1), q]
             end
             j = tg0 + t
             j < M && gemv_store!(y, j, incy, v, alpha, beta, Val(BETA))
+            t += Int32(32 * WC * WK)
         end
     end
     return
@@ -987,8 +995,22 @@ end
 # reach the memory bandwidth once enough loads are in flight. For A·x, that takes 8 rows per
 # thread for tall matrices, and enough simdgroups splitting K for about 128 of them in all
 # when there are few rows. The threadgroups stay at 512 threads or fewer, which all of these
-# configurations support. The transposed kernel takes four columns per simdgroup, and splits
+# configurations support. The transposed kernel takes four columns per thread, and splits
 # them over up to 16 simdgroups, as many as leave each simdgroup two steps of its loop.
+#
+# With all 32 lanes splitting an x of up to 64 elements, most lanes of the transposed kernel
+# have no elements, and it launches 32 threads for every 4 outputs: for an x of 1, 4 and 16
+# it was 3-16×, 2.6-9× and 1.3-5.5× slower than the fastest of the tensor kernel and MPSGraph
+# on an M1, M2, M2 Max, M5 and M6. Such an x is split between only as many lanes as leave
+# each two steps of its loop (one lane up to 15 elements, 8 at 64), and the others lie side
+# by side across the outputs, as MLX's kernel has them for an x of up to 64. An x of fewer
+# than 4 elements is read whole, without the masked last step. On an M2 Max, with 2^24
+# elements of A, that takes an x of 1, 4 and 16 from 12.9, 2.3 and 0.55 ms to 0.33, 0.24 and
+# 0.18 ms for `Float32`, and from 12.6, 2.4 and 0.59 ms to 0.26, 0.11 and 0.092 ms for
+# `Float16`, 1.3-7× faster than the fastest of the tensor kernel and MPSGraph, and within
+# 16% of the fastest layout but for a `Float16` x of 1 (0.17 ms with 8 columns per thread,
+# which is slower for `Float32`). Lengths from 32, and other devices, weren't timed: the
+# layout follows the rule for the simdgroups there.
 function gemv_config(tA::Char, M::Integer, K::Integer)
     if tA === 'N'
         R = M >= 4096 ? 8 : M >= 1024 ? 4 : 1
@@ -999,12 +1021,21 @@ function gemv_config(tA::Char, M::Integer, K::Integer)
         end
         return 32 * KT, groups, (R, KT, 4)
     else
-        C, V, WC = 4, 4, 1
+        C, WC = 4, 1
+        V = clamp(K, 1, 4)
+        LK = 32                                     # the lanes that split K
+        if K <= 64
+            LK = 1
+            while 2 * LK * V * 2 <= K               # 2·LK lanes, 2 steps of V each
+                LK *= 2
+            end
+        end
+        LC = 32 ÷ LK
         WK = 1
         while WK < 16 && 2 * WK * 32 * V * 2 <= K   # 2·WK simdgroups, 2 steps of 32·V each
             WK *= 2
         end
-        return 32 * WC * WK, cld(M, WC * C), (C, V, WC, WK)
+        return 32 * WC * WK, cld(M, WC * LC * C), (C, V, WC, WK, LC)
     end
 end
 
