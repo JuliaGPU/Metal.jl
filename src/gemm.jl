@@ -756,9 +756,12 @@ const GEMM_TENSOR_SPLIT_K = 32
 # with up to 11 numbers of slices, this selection is on average 6-12% slower than the fastest
 # of them for `Float32` on an M1, M2, M2 Max, M5 and M6 (11-24% when only products of 512²
 # to 1024² elements were split like this), and 7-8% for `Float16` on the first three
-# (13-18% when split for their threadgroups only). The M1 gains nothing for `Float32` (12%,
-# from 11%): it would rather have slices of about 1024, which the M2 Max loses with. Some
-# products lose: on the M6, `Float32` 512×128×32768 takes 1.1 ms in 3 slices and 2.1 ms in
+# (13-18% when split for their threadgroups only). The M1 is the exception for `Float32`:
+# outside of products of 512² to 1024² elements, 9 of the products are over 10% slower
+# split like this and 7 over 10% faster (250×250×32768 takes 7.4 ms unsplit and 9.9 ms in 16
+# slices), so its generation only splits that band for the length of the contraction. It
+# would rather have slices of about 1024, which the M2 Max loses with. Some products lose
+# elsewhere too: on the M6, `Float32` 512×128×32768 takes 1.1 ms in 3 slices and 2.1 ms in
 # 16, and on the M2 `Float16` 2048×2048×16384 takes 64 ms unsplit and 99 ms in 2.
 # Contractions below 8192 don't gain on average (2048×1024×4096 loses). Neither do 2-byte
 # products on the M5 and M6, and relaxed `Float32` ones there, which matmul2d multiplies like
@@ -775,6 +778,7 @@ function gemm_tensor_splits(M::Integer, N::Integer, K::Integer, groups::Integer;
     splits = clamp((5 * cores) ÷ groups, 1, max(maxsplits, 1))
     # the length of the slices of a long contraction, 0 to not split it for its length
     slice = !narrow ? 2048 : family == 7 || family == 8 ? 4096 : 0
+    family == 7 && !narrow && !(512 * 512 <= M * N <= 1024 * 1024) && (slice = 0)
     if slice != 0 && K >= 8192
         splits = max(splits, min(K ÷ slice, maxsplits))
     end

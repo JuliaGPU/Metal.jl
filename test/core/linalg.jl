@@ -1230,6 +1230,15 @@ end
                 @test splits(512, 512, 8191, 128; narrow = true, family) == 1
                 @test splits(512, 512, 8192, 128; family) == 4
             end
+            # the M1 generation only splits products of 512² to 1024² elements of 4-byte
+            # inputs for the length of their contraction
+            @test splits(1024, 1024, 16384, 512; family = 7) == 8
+            @test splits(512, 511, 8192, 128; family = 7) == 1
+            @test splits(1024, 1025, 8192, 512; family = 7) == 1
+            @test splits(256, 256, 32768, 64; family = 7) == 1
+            @test splits(2048, 1024, 16384, 1024; family = 7) == 1
+            @test splits(256, 256, 32768, 64; family = 7, narrow = true) == 8
+            @test splits(256, 256, 32768, 64; family = 8) == 16
             for family in (0, 9, 10, 11, 12)
                 @test splits(512, 512, 16384, 128; narrow = true, family) == 1
                 @test splits(512, 512, 8192, 128; family) == 4
