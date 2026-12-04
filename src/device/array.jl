@@ -6,12 +6,10 @@ export MtlDeviceArray, MtlDeviceVector, MtlDeviceMatrix
 ## element layout
 
 # the size of an array element, including padding. for isbits unions, this can be larger
-# than `sizeof`. generated on Julia 1.10, so that it folds to a constant in device code.
-@static if VERSION < v"1.11"
-    @generated aligned_sizeof(::Type{T}) where {T} = :($(Base.aligned_sizeof(T)))
-else
-    import Base: aligned_sizeof
-end
+# than `sizeof`. generated, so that it is a constant in device code: `Base.aligned_sizeof`
+# isn't folded on Julia 1.10, nor on later versions under `--check-bounds=no`, and would
+# read the type's layout from host memory at run time.
+@generated aligned_sizeof(::Type{T}) where {T} = :($(Base.aligned_sizeof(T)))
 
 # the alignment of an array element, which `Base.datatype_alignment` doesn't know for unions
 @generated function element_alignment(::Type{T}) where {T}
