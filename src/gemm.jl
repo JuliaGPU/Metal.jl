@@ -1039,6 +1039,28 @@ function gemv_config(tA::Char, M::Integer, K::Integer)
     end
 end
 
+# A single output, `y[1] = α·Σ a[k]·x[k] + β·y[1]`, is the dot product of x with the row of A
+# (for A·x, its elements a column stride apart) or with its column (transposed). The kernels
+# above share out the outputs, so they give it a single threadgroup, and for A·x a single
+# lane of each of its simdgroups: 16 threads read all of A. The reductions of GPU arrays
+# share out the elements instead, so a long x goes to them: the sum of the products in
+# `Float32`, into an array of one element that is then scaled and combined with y. On an M2
+# Max, an x of 2^24 elements takes 0.40 ms for `Float32` and 0.21 ms for `Float16` like
+# that, where the kernels above took 121 and 108 ms for A·x and 7.8 and 6.5 ms transposed
+# (and the tensor kernel, in 512 slices, 1.4 and 1.3 ms). A kernel of our own for it, with
+# MLX's blocks of 512 threads and 32 elements each and a second one to add up their sums,
+# took as long (0.40 and 0.22 ms). `gemv_as_dot` is whether a product is run like this: one
+# with a single output, and an x long enough to make up for the three kernels that take the
+# place of one, which need about 0.03 ms for a short x there. A·x, which reads x with 16
+# threads, takes longer than that from about 16384 elements (0.065 ms), and the transposed
+# kernel, whose 512 threads all read it, from about 131072 (0.03-0.06 ms, and 0.05-0.075 ms
+# at 262144).
+gemv_as_dot(tA::Char, M::Integer, K::Integer) = M == 1 && K >= (tA === 'N' ? 16384 : 131072)
+gemv_mul(a, x) = Float32(a) * Float32(x)
+# the `n` elements of `v` that are `inc` apart, from its first (a contiguous view is an array,
+# which the reductions read faster than a stepped one)
+gemv_strided(v, inc, n) = inc == 1 ? view(v, 1:n) : view(v, range(1; step = inc, length = n))
+
 # A vector along dimension `dim` of a matrix operand, as an array starting at its first element
 # and its (positive) element stride, or `nothing`.
 function gemv_vector(X::MtlMatrixOperand{T}, dim::Int) where {T}
@@ -1072,13 +1094,31 @@ function gemv_operands(C::MtlMatrixOperand, A::MtlMatrixOperand, B::MtlMatrixOpe
     (Al === nothing || xl === nothing || yl === nothing) && return nothing
     length(first(Al)) <= typemax(Int32) || return nothing
     kernel = tA === 'N' ? gemv_n_kernel! : gemv_t_kernel!
+    # (as a dot product, A is a vector: its row, a column stride apart, or its column)
     return (; M, K, A = Al[1], ld = Al[2], x = xl[1], incx = xl[2], y = yl[1], incy = yl[2],
-            kernel, threads, groups, params)
+            kernel, threads, groups, params,
+            dot = gemv_as_dot(tA, M, K), inca = tA === 'N' ? Al[2] : 1)
 end
 supports_gemv(C, A, B, tA::Char, tB::Char) = gemv_operands(C, A, B, tA, tB) !== nothing
 
 function gemv_native!(op, alpha, beta)
     α, β = Float32(alpha), Float32(beta)
+    if op.dot
+        # (`mapreducedim!` adds to what its destination holds)
+        r = fill!(MtlVector{Float32}(undef, 1), 0.0f0)
+        a = gemv_strided(op.A, op.inca, op.K)
+        x = gemv_strided(op.x, op.incx, op.K)
+        Base.mapreducedim!(identity, +, r, Broadcast.broadcasted(gemv_mul, a, x))
+        # β = 0 doesn't read y, so that NaNs in it don't propagate
+        if iszero(β)
+            op.y .= α .* r
+        else
+            op.y .= α .* r .+ β .* op.y
+        end
+        # (the buffer is only released once the kernels that use it are done, see `free`)
+        unsafe_free!(r)
+        return
+    end
     args = (op.y, op.A, op.x, α, β, Int32(op.M), Int32(op.K), Int32(op.ld), Int32(op.incx),
             Int32(op.incy), map(Val, op.params)..., Val(!iszero(β)))
     kernel = op.kernel
