@@ -15,6 +15,7 @@
 # - `prune!` leaves the methods that were far behind in the first round out of the others.
 using Metal, LinearAlgebra, Printf, Statistics, Random, BFloat16s
 using ObjectiveC, ObjectiveC.Foundation
+include(joinpath(@__DIR__, "shapes.jl"))
 
 const REPS = parse(Int, get(ENV, "REPS", "5"))
 const ROUNDS = parse(Int, get(ENV, "ROUNDS", "3"))
@@ -47,6 +48,16 @@ matvec_aborts(::Type{E}, M) where {E} = APPLE10 && E === Float32 && M >= 65536
 # signed values, whole ones for the integer types
 random(::Type{E}, dims) where {E} =
     E <: Integer ? E.(rand(E <: Unsigned ? (0:6) : (-3:3), dims)) : E.(rand(Float32, dims) .- 0.5f0)
+
+# The tile and the number of slices that `gemm_tensor!` runs an M×N×K product with, given the
+# keywords `kw`: its rules select the tile sides and the slices that aren't given. `narrow`
+# says that both inputs take at most 2 bytes per element, as `gemm_tensor!` tells its rules.
+function tensor_plan(M, N, K, tA, narrow; kw...)
+    p = Metal.gemm_tensor_plan(M, N, K; family = Metal.gemm_tensor_family(),
+                               tier = Metal.gemm_tensor_tier(), cores = Metal.gemm_tensor_cores(),
+                               narrow, trA = tA != 'N', kw...)
+    return "$(p.tile[1])x$(p.tile[2])", p.slices
+end
 
 ## conditions
 
@@ -175,12 +186,16 @@ function time_methods(emit, meths; errs = Dict(), slow = (), sample = wall_ms, p
     return times
 end
 
+# the methods that are timed in every round: what the others are set against
+const BASELINES = ("rule", "mpsgraph")
+
 # After the first round, adds the methods that took over 3 times as long as the fastest one
-# to `slow`, to leave them out of the other rounds.
+# to `slow`, to leave them out of the other rounds. The baselines stay, and don't count as
+# the fastest either: MPSGraph may be that much faster than everything else.
 function prune!(slow, times)
-    best = minimum(values(times); init = Inf)
+    best = minimum((v for (k, v) in times if k ∉ BASELINES); init = Inf)
     for (k, v) in times
-        v > 3best && push!(slow, k)
+        k ∉ BASELINES && v > 3best && push!(slow, k)
     end
     return slow
 end
