@@ -660,6 +660,45 @@ end
             end
         end
 
+        # a single output with a long x is a dot product, which goes to the reductions
+        dotmin(tA) = tA == 'N' ? 16384 : 131072
+        @test !Metal.gemv_as_dot('N', 1, dotmin('N') - 1)
+        @test Metal.gemv_as_dot('N', 1, dotmin('N'))
+        @test !Metal.gemv_as_dot('T', 1, dotmin('T') - 1)
+        @test Metal.gemv_as_dot('T', 1, dotmin('T'))
+        @test Metal.gemv_as_dot('C', 1, dotmin('T'))
+        @test !Metal.gemv_as_dot('N', 2, 2^24)
+        @test !Metal.gemv_as_dot('T', 2, 2^24)
+        @testset "dot $tA 1×$K" for tA in ('N', 'T', 'C'),
+                                    K in dotmin(tA) .+ (0, 1, 100_003)
+            for (α, β) in ((1, 0), (2, 0.5))
+                @test gemvtest(Float32, Float32, Float32, tA, 1, K, α, β)
+                @test gemvtest(Float16, Float16, Float16, tA, 1, K, α, β)
+                @test gemvtest(BFloat16, Float32, Float32, tA, 1, K, α, β)
+            end
+        end
+        # the same for an x of any length, and for a strided row and x
+        @testset "dot $tA, $(strided ? "strided" : "dense")" for tA in ('N', 'T'), strided in (false, true)
+            for K in (1, 5, 1000)
+                # (the rows of Q are strided vectors, the columns of Qt ones at an offset)
+                Q = MtlArray(rand(Float32, 3, K + 1) .- 0.5f0)
+                Qt = MtlArray(rand(Float32, K + 2, 3) .- 0.5f0)
+                A = !strided ? MtlArray(rand(Float32, tA == 'N' ? (1, K) : (K, 1)) .- 0.5f0) :
+                    tA == 'N' ? view(Q, 2:2, 2:K+1) : view(Qt, 2:K+1, 2:2)
+                x, tB = strided ? (view(Q, 3:3, 1:K), 'T') :
+                                  (MtlArray(rand(Float32, K, 1) .- 0.5f0), 'N')
+                a = vec(Float64.(Array(A))); xh = vec(Float64.(Array(x)))
+                for (α, β) in ((1, 0), (2, 0.5))
+                    y0 = iszero(β) ? [NaN32] : rand(Float32, 1)
+                    dy = MtlArray(reshape(y0, 1, 1))
+                    op = Metal.gemv_operands(dy, A, x, tA, tB)
+                    Metal.gemv_native!(merge(op, (; dot = true)), α, β)
+                    ref = α * sum(a .* xh) + (iszero(β) ? 0.0 : β * y0[1])
+                    @test abs(Array(dy)[1] - ref) <= 1e-5 * (abs(α) * sum(abs.(a .* xh)) + abs(β))
+                end
+            end
+        end
+
         # views: matrices with a column stride and an offset, vectors at an offset or strided;
         # what lies outside of the destination view stays untouched
         P = MtlArray(rand(Float32, 70, 80)); p = MtlArray(rand(Float32, 200))
