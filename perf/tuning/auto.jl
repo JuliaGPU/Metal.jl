@@ -1,9 +1,10 @@
 # End-to-end `mul!` comparison of `matmul_alg` choices on the same allocations.
-# Prints `M,label,round,T,TC,M,N,K,tA,tB,α,β,alg,precision,wall_ms,relerr`,
-# where `relerr` is the error of the result.
+# Prints `M,label,round,T,TC,M,N,K,tA,tB,α,β,alg,precision,wall_ms,relerr,thermal,low_power`,
+# where `relerr` is the error of the result, and `thermal` and `low_power` are the conditions
+# that the row was timed in.
 # The algorithms of a product are checked and timed as `common.jl` has it, like the tiles of
-# `tiles.jl`, which is also where `relerr` is from; the latency of a quick product is the median
-# of 50 single calls instead.
+# `tiles.jl`, which is also where `relerr` and the conditions are from; the latency of a quick
+# product is the median of 50 single calls instead.
 #   julia --project=env auto.jl SUITE [ALGS]     (ALGS: comma-separated, default native,MPSGraph;
 #                                                 env T=Float32|Float16|BFloat16, ROUNDS=3, REPS=5, VERIFY=1, SHAPES=filter substring)
 using Base.ScopedValues
@@ -39,9 +40,9 @@ function compare(label, T, M, N, K; tA = 'N', tB = 'N', α = 1, β = 0, TC = T,
             Dict()
         end
         time_methods(meths; errs, sample = latency ? latency_ms : wall_ms, product = "$T,$M,$N,$K",
-                     tag = string ∘ first) do (alg, precision), (w,), err
-            @printf("M,%s,%d,%s,%s,%d,%d,%d,%c,%c,%g,%g,%s,%s,%.5f,%.3g\n", label,
-                    round, T, TC, M, N, K, tA, tB, α, β, alg, precision, w, err)
+                     tag = string ∘ first) do (alg, precision), (w,), err, conds
+            @printf("M,%s,%d,%s,%s,%d,%d,%d,%c,%c,%g,%g,%s,%s,%.5f,%.3g,%s,%s\n", label,
+                    round, T, TC, M, N, K, tA, tB, α, β, alg, precision, w, err, conds...)
         end
         A = B = C = nothing; GC.gc(false)
     end
