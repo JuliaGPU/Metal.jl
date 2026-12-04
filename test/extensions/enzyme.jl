@@ -133,6 +133,12 @@ function square_y!(y, x)
     return
 end
 
+function square_2d!(y, x)
+    p = thread_position_in_grid()
+    @inbounds y[p.x, p.y] = x[p.x, p.y] * x[p.x, p.y]
+    return
+end
+
 function square_stride!(y, x)
     i = thread_position_in_grid().x
     while i <= length(y)
@@ -243,6 +249,14 @@ gradient(mode, dy, dx) = Array(mode === Forward ? dy : dx)
         autodiff(mode, (y, x) -> (@metal threads=4 square!(y, view(x, 3:6)); nothing), Const,
                  Duplicated(y, dy), Duplicated(xv, dxv))
         @test (mode === Forward ? Array(dy) : Array(dxv)[3:6]) ≈ 2 .* Float32[3, 4, 5, 6]
+
+        # a two-dimensional grid, indexing with several components of the thread position
+        xm = MtlArray(reshape(Float32.(1:24), 4, 6))
+        y, dy, dx = seeded(mode, xm)
+        autodiff(mode, (y, x) -> (@metal threads=(2, 2) groups=(2, 3) square_2d!(y, x); nothing),
+                 Const, Duplicated(y, dy), Duplicated(xm, dx))
+        @test Array(y) ≈ Array(xm) .^ 2
+        @test gradient(mode, dy, dx) ≈ 2 .* Array(xm)
     end
 
     @testset "batched forward" begin

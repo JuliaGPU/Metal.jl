@@ -88,6 +88,11 @@ for (intr, offset) in dim_intr
     end
 end
 
+# the declarations that GPUCompiler replaces with parameters of the kernel
+const input_intrinsics = Set{String}(
+    Iterators.flatten((("julia.air.$intr.i32", "julia.air.$intr.i16") for (intr, _) in nodim_intr)) ∪
+    Iterators.flatten((("julia.air.$intr.v3i32", "julia.air.$intr.v3i16") for (intr, _) in dim_intr)))
+
 ## Documentation
 
 const xyz = "@NamedTuple{x::UInt32, y::UInt32, z::UInt32}"
