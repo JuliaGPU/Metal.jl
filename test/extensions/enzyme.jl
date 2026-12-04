@@ -112,3 +112,215 @@ end
     autodiff(Reverse, ka_square_launch!, Duplicated(y, dy), Duplicated(x, dx))
     @test Array(dx) ≈ Float32[2, 4, 6, 8]
 end
+
+function square!(y, x)
+    i = thread_position_in_grid().x
+    if i <= length(y)
+        @inbounds y[i] = x[i] * x[i]
+    end
+    return
+end
+
+function scale!(y, a, x, s)
+    i = thread_position_in_grid().x
+    @inbounds y[i] = s * a[i] * x[i] * x[i]
+    return
+end
+
+function square_y!(y, x)
+    i = thread_position_in_grid().y
+    @inbounds y[i] = x[i] * x[i]
+    return
+end
+
+function square_2d!(y, x)
+    p = thread_position_in_grid()
+    @inbounds y[p.x, p.y] = x[p.x, p.y] * x[p.x, p.y]
+    return
+end
+
+function square_stride!(y, x)
+    i = thread_position_in_grid().x
+    while i <= length(y)
+        @inbounds y[i] = x[i] * x[i]
+        i += threads_per_grid().x
+    end
+    return
+end
+
+function square_rand!(y, x)
+    i = thread_position_in_grid().x
+    @inbounds y[i] = x[i] * x[i] + 0 * rand(Float32)
+    return
+end
+
+function square_log!(y, x)
+    i = thread_position_in_grid().x
+    i == 1 && @mtlprintf("logging\n")
+    @inbounds y[i] = x[i] * x[i]
+    return
+end
+
+# whether differentiating `f(y, x)` gives the gradient of `y = x .^ 2`, or fails with an
+# error of the given type
+function differentiates(f, mode, xa; fails_with::Type=Union{})
+    x = MtlArray(xa)
+    y, dy, dx = seeded(mode, x)
+    try
+        autodiff(mode, f, Const, Duplicated(y, dy), Duplicated(x, dx))
+    catch err
+        err isa fails_with || rethrow()
+        return false
+    end
+    return gradient(mode, dy, dx) ≈ 2 .* xa
+end
+
+# zero-initialized primal and seeded shadow arrays for `y = f(x)`, in forward or reverse mode
+function seeded(mode, x)
+    y = Metal.zeros(eltype(x), size(x))
+    if mode === Forward
+        dx, dy = Metal.ones(eltype(x), size(x)), Metal.zeros(eltype(x), size(x))
+    else
+        dx, dy = Metal.zeros(eltype(x), size(x)), Metal.ones(eltype(x), size(x))
+    end
+    return y, dy, dx
+end
+# the derivative seen by the shadow that wasn't seeded
+gradient(mode, dy, dx) = Array(mode === Forward ? dy : dx)
+
+@testset "kernel launches" begin
+    xa = Float32[1, 2, 3, 4]
+
+    @testset "$mode" for mode in (Forward, Reverse)
+        x = MtlArray(xa)
+
+        y, dy, dx = seeded(mode, x)
+        autodiff(mode, (y, x) -> (@metal threads=4 square!(y, x); nothing), Const,
+                 Duplicated(y, dy), Duplicated(x, dx))
+        @test Array(y) ≈ xa .^ 2
+        @test gradient(mode, dy, dx) ≈ 2 .* xa
+
+        # with a constant array and a constant scalar
+        a = MtlArray(Float32[1, 2, 3, 4])
+        y, dy, dx = seeded(mode, x)
+        autodiff(mode, (y, a, x, s) -> (@metal threads=4 scale!(y, a, x, s); nothing), Const,
+                 Duplicated(y, dy), Const(a), Duplicated(x, dx), Const(3f0))
+        @test gradient(mode, dy, dx) ≈ 6 .* Array(a) .* xa
+
+        # compiled first, then launched by calling the kernel object
+        y, dy, dx = seeded(mode, x)
+        function launch_later(y, x)
+            kernel = @metal launch=false square!(y, x)
+            kernel(y, x; threads=min(length(y), kernel.maxthreads))
+            return
+        end
+        autodiff(mode, launch_later, Const, Duplicated(y, dy), Duplicated(x, dx))
+        @test gradient(mode, dy, dx) ≈ 2 .* xa
+        y, dy, dx = seeded(mode, x)
+        function launch_compiled(y, x)
+            tt = Tuple{typeof(Metal.mtlconvert(y)), typeof(Metal.mtlconvert(x))}
+            kernel = Metal.mtlfunction(square!, tt)
+            kernel(y, x; threads=length(y))
+            return
+        end
+        autodiff(mode, launch_compiled, Const, Duplicated(y, dy), Duplicated(x, dx))
+        @test gradient(mode, dy, dx) ≈ 2 .* xa
+
+        # launch and compiler keywords; the tape has an entry per thread of the grid
+        xb = MtlArray(Float32.(1:24))
+        y, dy, dx = seeded(mode, xb)
+        autodiff(mode, (y, x) -> (@metal groups=3 threads=8 maxthreads=8 name="sq" square!(y, x); nothing),
+                 Const, Duplicated(y, dy), Duplicated(xb, dx))
+        @test gradient(mode, dy, dx) ≈ 2 .* Array(xb)
+        y, dy, dx = seeded(mode, x)
+        autodiff(mode, (y, x) -> (@metal threads=(1, 4) square_y!(y, x); nothing), Const,
+                 Duplicated(y, dy), Duplicated(x, dx))
+        @test gradient(mode, dy, dx) ≈ 2 .* xa
+
+        # array wrappers
+        xm = MtlArray(reshape(Float32.(1:8), 2, 4))
+        y, dy, dx = seeded(mode, xm)
+        autodiff(mode, (y, x) -> (@metal threads=8 square!(vec(y), reshape(x, 8)); nothing),
+                 Const, Duplicated(y, dy), Duplicated(xm, dx))
+        @test gradient(mode, dy, dx) ≈ 2 .* Array(xm)
+        xv = MtlArray(Float32.(1:8))
+        _, _, dxv = seeded(mode, xv)
+        y, dy, _ = seeded(mode, x)
+        autodiff(mode, (y, x) -> (@metal threads=4 square!(y, view(x, 3:6)); nothing), Const,
+                 Duplicated(y, dy), Duplicated(xv, dxv))
+        @test (mode === Forward ? Array(dy) : Array(dxv)[3:6]) ≈ 2 .* Float32[3, 4, 5, 6]
+
+        # a two-dimensional grid, indexing with several components of the thread position
+        xm = MtlArray(reshape(Float32.(1:24), 4, 6))
+        y, dy, dx = seeded(mode, xm)
+        autodiff(mode, (y, x) -> (@metal threads=(2, 2) groups=(2, 3) square_2d!(y, x); nothing),
+                 Const, Duplicated(y, dy), Duplicated(xm, dx))
+        @test Array(y) ≈ Array(xm) .^ 2
+        @test gradient(mode, dy, dx) ≈ 2 .* Array(xm)
+    end
+
+    @testset "batched forward" begin
+        x = MtlArray(xa)
+        y = Metal.zeros(Float32, 4)
+        dx = (Metal.ones(Float32, 4), MtlArray(fill(2f0, 4)))
+        dy = (Metal.zeros(Float32, 4), Metal.zeros(Float32, 4))
+        autodiff(Forward, (y, x) -> (@metal threads=4 square!(y, x); nothing), Const,
+                 BatchDuplicated(y, dy), BatchDuplicated(x, dx))
+        @test Array(dy[1]) ≈ 2 .* xa
+        @test Array(dy[2]) ≈ 4 .* xa
+    end
+
+    # the derivative with respect to a scalar would have to be summed over all threads
+    @testset "active scalar" begin
+        x, a = MtlArray(xa), Metal.ones(Float32, 4)
+        y, dy, dx = seeded(Reverse, x)
+        @test_throws ArgumentError autodiff(Reverse,
+            (y, a, x, s) -> (@metal threads=4 scale!(y, a, x, s); nothing), Const,
+            Duplicated(y, dy), Const(a), Duplicated(x, dx), Active(3f0))
+
+        # Enzyme passes scalars to a rule on a kernel object as active, even constant ones
+        function launch_later(y, a, x, s)
+            kernel = @metal launch=false scale!(y, a, x, s)
+            kernel(y, a, x, s; threads=length(y))
+            return
+        end
+        @test_throws ArgumentError autodiff(Reverse, launch_later, Const,
+            Duplicated(y, dy), Const(a), Duplicated(x, dx), Const(3f0))
+    end
+
+    @testset "captured arrays" begin
+        function launch_closure(y, x, a)
+            @metal threads=4 ((y, x) -> (i = thread_position_in_grid().x;
+                                         @inbounds y[i] = a[i] * x[i] * x[i];
+                                         nothing))(y, x)
+            return
+        end
+        x, a = MtlArray(xa), MtlArray(Float32[1, 2, 3, 4])
+        @testset "$mode" for mode in (Forward, Reverse)
+            y, dy, dx = seeded(mode, x)
+            autodiff(mode, launch_closure, Const, Duplicated(y, dy), Duplicated(x, dx), Const(a))
+            @test gradient(mode, dy, dx) ≈ 2 .* Array(a) .* xa
+
+            # the kernel function is constant, so its captures can't be differentiated
+            y, dy, dx = seeded(mode, x)
+            @test_throws ArgumentError autodiff(mode, launch_closure, Const, Duplicated(y, dy),
+                                                Duplicated(x, dx),
+                                                Duplicated(a, Metal.zeros(Float32, 4)))
+        end
+    end
+
+    @testset "unsupported" begin
+        # loops whose trip count isn't known need a tape that is allocated on the device
+        @test differentiates((y, x) -> (@metal threads=2 square_stride!(y, x); nothing), Forward, xa)
+        @test_broken differentiates((y, x) -> (@metal threads=2 square_stride!(y, x); nothing),
+                                    Reverse, xa; fails_with=Metal.GPUCompiler.InvalidIRError)
+
+        # code that can throw a Julia exception, such as the device RNG, isn't compiled for
+        # the GPU when Enzyme differentiates it
+        @test_broken differentiates((y, x) -> (@metal threads=4 square_rand!(y, x); nothing),
+                                    Forward, xa; fails_with=Metal.GPUCompiler.InvalidIRError)
+        # neither are calls to variadic functions
+        @test_broken differentiates((y, x) -> (@metal threads=4 square_log!(y, x); nothing),
+                                    Forward, xa; fails_with=Metal.LLVM.LLVMException)
+    end
+end

@@ -142,11 +142,21 @@ function GPUCompiler.finish_module!(@nospecialize(job::AnyMetalJob),
                    Tuple{CompilerJob{MetalCompilerTarget}, LLVM.Module, LLVM.Function},
                    job, mod, entry)
 
-    # annotate Metal 4 tensor-ops runtime functions as externally defined, for the validator
     for f in mod.functions
-        if isdeclaration(f) && startswith(f.name, "__tensorops_impl_")
+        isdeclaration(f) || continue
+        # annotate Metal 4 tensor-ops runtime functions as externally defined, for the validator
+        if startswith(f.name, "__tensorops_impl_")
             f.section = "air.externally_defined"
             push!(f.function_attributes, EnumAttribute(:convergent))
+        end
+        # an input of the kernel, such as the thread's position, is the same for every read,
+        # and an integer. Enzyme can't infer the latter when a value combines several reads,
+        # e.g. `p.x + (p.y-1)*n`, and then fails to find a derivative for the read. this
+        # runs before Enzyme differentiates a function compiled for this target.
+        if f.name in input_intrinsics
+            f.memory_effects = MemoryEffects(:none)
+            push!(f.function_attributes, EnumAttribute(:nounwind))
+            push!(f.return_attributes, StringAttribute("enzyme_type", "{[-1]:Integer}"))
         end
     end
 
