@@ -1,5 +1,6 @@
 # The products that the suites of `tiles.jl` and `gemv.jl` time. They are here, and not in
-# those scripts, so that others can tell what they time.
+# those scripts, for `auto.jl`: it leaves out the products that they time next to MPSGraph (see
+# `ELSEWHERE` there), and takes which those are from the same lists as they do.
 
 # The products of the sweep, trans, valid and splits suites of `tiles.jl`, each as
 # `(M, N, K, tA, tB)`, in the order that they are timed in.
