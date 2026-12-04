@@ -486,7 +486,6 @@ const GEMM_TENSOR_WN = 2
 # want wider tiles for more shapes.
 # - 64×32 for `C` with 2 to 16 columns (0.0% and 1.7%, 5.3% and 8.4% with 64×16). A single
 #   column wasn't timed with it and keeps 64×16.
-# - 16×64 for `C` with up to 32 rows (4.1% and 1.8%, 10.3% and 4.3% with 16×8).
 # - 32×64 for `C` with few rows on the M5 only: 3.7% on both a 10-core and an 8-core one,
 #   where 64×32 is 5.5% and 8.9%, and 64×16 32.5% and 36.5%. The M6 keeps 64×16 (6.9%, 9.4%
 #   with 64×32), measured on one device.
@@ -496,6 +495,9 @@ const GEMM_TENSOR_WN = 2
 #   and 1.4 ms), where the four products of under 512² elements, which it splits into 3-5
 #   slices, run within 8% of what they did. With shorter contractions 64×32 loses (1.3-1.7×
 #   for 256³ and 384³); none between 1024 and 4096 were timed.
+# `C` with up to 32 rows keeps 16×8. 16×64 is faster for it on those two devices (4.1% and
+# 1.8%, where 16×8 is 10.3% and 4.3%), but not on an M5 with 8 GPU cores: 18.4%, hardly
+# better than the 21.0% of 16×8, with 8×4096×4096 taking 0.85 ms in place of 0.42 ms.
 #
 # The M1 and M2 differ in more ways. With up to 16 rows they want 8×16 tiles, 32×16 with up
 # to 32, and 32×32 with few rows (16×64 for 4-byte inputs on the M1, which is 14.6% off the
@@ -552,7 +554,7 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
     else
         fast = narrow && family != 9
         N <= 16 && return fast && N > 1 ? (64, 32) : (64, 16)
-        M <= 32 && return fast ? (16, 64) : (16, 8)
+        M <= 32 && return (16, 8)
         few_rows && return !fast ? (32, 16) : family == 10 ? (32, 64) : (64, 16)
         relaxed && family >= 10 && return (64, 32)
         few_cols && return fast ? (64, 32) : narrow ? (16, 16) : (16, 64)

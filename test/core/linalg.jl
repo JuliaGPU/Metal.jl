@@ -1107,8 +1107,7 @@ end
                 # few rows
                 @test tiles(16, 4096; family) == (old ? (8, 16) : (16, 8))
                 @test tiles(32, 4096; family) == (old ? (32, 16) : (16, 8))
-                @test tiles(32, 4096; family, narrow = true) ==
-                      (old ? (32, 16) : fast ? (16, 64) : (16, 8))
+                @test tiles(32, 4096; family, narrow = true) == (old ? (32, 16) : (16, 8))
                 # (the M1 wants 16×64 for 4-byte inputs)
                 @test tiles(33, 4096; family) ==
                       (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
