@@ -123,6 +123,14 @@ if args.list === nothing
         delete!(testsuite, "core/mtl/metal4")
     end
 
+    # Enzyme is not a test dependency, as it supports fewer Julia versions than Metal.jl and is
+    # slow to load; CI adds it to the test environment in a job of its own
+    if Base.find_package("Enzyme") === nothing
+        "extensions/enzyme" in args.positionals &&
+            error("The Enzyme tests were selected, but Enzyme is not in the test environment")
+        delete!(testsuite, "extensions/enzyme")
+    end
+
     if Metal.DefaultStorageMode != Metal.PrivateStorage
         # GPUArrays' scalar indexing tests assume that indexing is not supported
         delete!(testsuite, "gpuarrays/indexing scalar")
