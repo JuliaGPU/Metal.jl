@@ -1087,8 +1087,8 @@ end
             @test all(tiles(M, N; family = 10, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
                       for M in dims, N in dims, narrow in (false, true), transA in (false, true),
                           K in (0, 4096) if !(narrow && 32 < M <= 256 && N >= 4M && N > 16))
-            @test tiles(256, 1024; family = 10, narrow = true) == (64, 32)
-            @test tiles(33, 4096; family = 10, narrow = true) == (64, 32)
+            @test tiles(256, 1024; family = 10, narrow = true) == (32, 64)
+            @test tiles(33, 4096; family = 10, narrow = true) == (32, 64)
             @test tiles(256, 1024; family = 10) == (32, 16)
             @test all(tiles(M, N; family = 9, transA) == tiles(M, N; family = 11, transA)
                       for M in dims, N in dims, transA in (false, true))

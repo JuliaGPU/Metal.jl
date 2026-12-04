@@ -486,8 +486,9 @@ const GEMM_TENSOR_WN = 2
 # want wider tiles for more shapes.
 # - 64×32 for `C` with 2 to 16 columns (0.0% and 1.7%, 5.3% and 8.4% with 64×16). A single
 #   column wasn't timed with it and keeps 64×16.
-# - 64×32 for `C` with few rows on the M5 only (5.5%, 32.5% with 64×16); the M6 keeps 64×16
-#   (6.9%, 9.4% with 64×32). Measured on one device each.
+# - 32×64 for `C` with few rows on the M5 only: 3.7% on both a 10-core and an 8-core one,
+#   where 64×32 is 5.5% and 8.9%, and 64×16 32.5% and 36.5%. The M6 keeps 64×16 (6.9%, 9.4%
+#   with 64×32), measured on one device.
 # - 64×32 for other products of up to 1024² elements once the contraction is at least 4096:
 #   over the 15 and 21 such products that were timed with several tiles, it is 1.3-3.1×
 #   faster than 32×16 on the M5 and up to 5.8× on the M6 (`Float16` 700×900×16384: 8.2 ms
@@ -557,7 +558,7 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
         fast = narrow && family != 9
         N <= 16 && return fast && N > 1 ? (64, 32) : (64, 16)
         M <= 32 && return (16, 8)
-        few_rows && return !fast ? (32, 16) : family == 10 ? (64, 32) : (64, 16)
+        few_rows && return !fast ? (32, 16) : family == 10 ? (32, 64) : (64, 16)
         relaxed && family >= 10 && return (64, 32)
         few_cols && return fast ? (64, 32) : narrow ? (16, 16) : (16, 64)
         M * N <= 1024 * 1024 && return fast && K >= 4096 ? (64, 32) : (32, 16)
