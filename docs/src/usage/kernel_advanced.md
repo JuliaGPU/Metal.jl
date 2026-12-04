@@ -266,3 +266,54 @@ end
 
 Modifying memory read through `Const` during the kernel is undefined behavior, including
 writes through another argument that aliases it.
+
+
+## Automatic differentiation
+
+[Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl) can differentiate code that uses `MtlArray`s,
+including kernels launched with `@metal`, in forward and in reverse mode. Load Enzyme to
+enable this:
+
+```julia
+using Metal, Enzyme
+
+function square!(y, x)
+    i = thread_position_in_grid().x
+    if i <= length(y)
+        @inbounds y[i] = x[i] * x[i]
+    end
+    return
+end
+
+x = MtlArray(Float32[1, 2, 3, 4])
+y = Metal.zeros(Float32, 4)
+dx = Metal.zeros(Float32, 4)  # receives the gradient
+dy = Metal.ones(Float32, 4)   # the gradient of the result
+
+autodiff(Reverse, (y, x) -> (@metal threads=4 square!(y, x); nothing), Const,
+         Duplicated(y, dy), Duplicated(x, dx))
+Array(dx)  # [2, 4, 6, 8]
+```
+
+A launch is differentiated by launching a kernel that differentiates the original one on the
+GPU, with the same launch configuration. In reverse mode, that takes two launches, and memory
+for the values each thread has to keep between them. The same goes for kernels written with
+KernelAbstractions.jl, and for calls of a kernel object returned by `@metal launch=false`.
+
+There are limitations:
+
+- Only arrays can be differentiated, not scalar arguments: in reverse mode, a kernel with a
+  scalar argument that is `Active` (or a floating-point scalar passed to a kernel object)
+  throws an error. Pass such values in an array instead.
+- The kernel function itself is constant, so arrays it captures are not differentiated; with
+  `@metal`, trying to throws an error. Pass such arrays as arguments instead.
+- A kernel object is differentiated by compiling its function again with the default compiler
+  options, as it doesn't record the ones it was compiled with. If the options change what the
+  kernel computes (e.g., `metal`, `fastmath`), launch it with `@metal` instead.
+- In reverse mode, loops whose trip count isn't known at compile time (e.g., grid-stride
+  loops) aren't supported.
+- Kernels that use the device-side random number generator, `@mtlprintf` or other output, or
+  operations that can throw an exception outside of bounds checks (e.g., integer division,
+  as used by `CartesianIndices`), fail to compile.
+- Broadcasting is not supported yet.
+- Copies between `MtlArray`s and CPU arrays can't be differentiated.
