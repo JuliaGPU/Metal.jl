@@ -448,7 +448,8 @@ const GEMM_TENSOR_WN = 2
 # size class (see `gemm_tensor_tier`), `narrow` says that both inputs take at most 2 bytes
 # per element (only `Float16` was measured), `transA` that `A` is read transposed, as
 # `(K, M)`, and `relaxed` that the operands are `Float32` ones that matmul2d may round (see
-# `gemm_tensor!`).
+# `gemm_tensor!`). `K` is the length of the contraction, which one rule depends on; 0 selects
+# as for a short one.
 #
 # No single tile is good everywhere: the best one depends on the GPU generation and size, on
 # the shape of `C`, and for some shapes on the element type and on whether `A` is stored
@@ -480,8 +481,28 @@ const GEMM_TENSOR_WN = 2
 # for few rows. Families other than the M3's (Apple9) are assumed to be like the M6. On the
 # M3, 2-byte inputs with few columns want 16×16.
 #
+# From the tuning suites of an M5 (Apple10) and an M6 on macOS 27 (`Float16`, 95 shapes
+# each; geometric means off each shape's fastest tile, M5 and M6): with 2-byte inputs they
+# want wider tiles for more shapes.
+# - 64×32 for `C` with 2 to 16 columns (0.0% and 1.7%, 5.3% and 8.4% with 64×16). A single
+#   column wasn't timed with it and keeps 64×16.
+# - 32×64 for `C` with few rows on the M5 only: 3.7% on both a 10-core and an 8-core one,
+#   where 64×32 is 5.5% and 8.9%, and 64×16 32.5% and 36.5%. The M6 keeps 64×16 (6.9%, 9.4%
+#   with 64×32), measured on one device.
+# - 64×32 for other products of up to 1024² elements once the contraction is at least 4096:
+#   over the 15 and 21 such products that were timed with several tiles, it is 1.3-3.1×
+#   faster than 32×16 on the M5 and up to 5.8× on the M6 (`Float16` 700×900×16384: 8.2 ms
+#   and 1.4 ms), where the four products of under 512² elements, which it splits into 3-5
+#   slices, run within 8% of what they did. With shorter contractions 64×32 loses (1.3-1.7×
+#   for 256³ and 384³); none between 1024 and 4096 were timed.
+# `C` with up to 32 rows keeps 16×8. 16×64 is faster for it on those two devices (4.1% and
+# 1.8%, where 16×8 is 10.3% and 4.3%), but not on an M5 with 8 GPU cores: 18.4%, hardly
+# better than the 21.0% of 16×8, with 8×4096×4096 taking 0.85 ms in place of 0.42 ms.
+#
 # The M1 and M2 differ in more ways. With up to 16 rows they want 8×16 tiles, 32×16 with up
-# to 32, and 32×32 with few rows. When `A` is stored transposed, products with few columns
+# to 32, and 32×32 with few rows (16×64 for 4-byte inputs on the M1, which is 14.6% off the
+# fastest tile over 13 such shapes where 32×32 is 28.1%; the M2 is fastest with 32×32). When
+# `A` is stored transposed, products with few columns
 # are fastest with tiles of 8 or 16 rows; otherwise 2-byte inputs with few columns want
 # 32×32. Small products want 16×32 on the M1. Large `Float32` products want tiles of 2048
 # elements, 32×64 on the M1 and 64×32 on the M2 once `M` exceeds 2048: with 32×32, a 4096²
@@ -511,7 +532,8 @@ const GEMM_TENSOR_WN = 2
 # precision and keep its 32×16. Earlier families ignore `relaxed_precision`, so their tiles
 # don't depend on it.
 function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
-                           narrow::Bool = false, transA::Bool = false, relaxed::Bool = false)
+                           narrow::Bool = false, transA::Bool = false, relaxed::Bool = false,
+                           K::Integer = 0)
     few_rows = M <= 256 && N >= 4M
     few_cols = N <= 256 && M >= 4N
     if (family == 7 || family == 8) && tier ∉ ('p', 'g')
@@ -523,7 +545,7 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
         N <= 16 && return transA ? (8, 32) : (64, 16)
         M <= 16 && return (8, 16)
         M <= 32 && return (32, 16)
-        few_rows && return (32, 32)
+        few_rows && return family == 7 && !narrow ? (16, 64) : (32, 32)
         few_cols && return transA ? (16, 32) : narrow ? (32, 32) : (16, 64)
         M * N <= 1024 * 1024 && return family == 7 ? (16, 32) : (32, 16)
         narrow && return (32, 32)
@@ -531,12 +553,12 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
         return M > 2048 ? (64, 32) : (32, 32)
     else
         fast = narrow && family != 9
-        N <= 16 && return (64, 16)
+        N <= 16 && return fast && N > 1 ? (64, 32) : (64, 16)
         M <= 32 && return (16, 8)
-        few_rows && return fast ? (64, 16) : (32, 16)
+        few_rows && return !fast ? (32, 16) : family == 10 ? (32, 64) : (64, 16)
         relaxed && family >= 10 && return (64, 32)
         few_cols && return fast ? (64, 32) : narrow ? (16, 16) : (16, 64)
-        M * N <= 1024 * 1024 && return (32, 16)
+        M * N <= 1024 * 1024 && return fast && K >= 4096 ? (64, 32) : (32, 16)
         return fast ? (64, 32) : (32, 32)
     end
 end
@@ -711,8 +733,8 @@ end
 const GEMM_TENSOR_SPLIT_K = 32
 
 # The number of slices to split a contraction of length `K` into, for a product whose tile
-# decomposition gives `groups` threadgroups, on a GPU with `cores` cores; 1 to not split it.
-# `narrow` says that both inputs take at most 2 bytes per element.
+# decomposition gives `groups` threadgroups, on a GPU of Apple family `family` with `cores`
+# cores; 1 to not split it. `narrow` says that both inputs take at most 2 bytes per element.
 #
 # A product is split into as many slices as keep the threadgroups of all of them within five
 # per GPU core, with slices of at least 512 (but the last, which takes what remains), at most
@@ -724,21 +746,44 @@ const GEMM_TENSOR_SPLIT_K = 32
 # M3 Pro, 333×222×15000 (42 threadgroups) takes 0.81 ms, 1.16-1.25 ms in 2-4 slices, and
 # 0.75 ms in 8.
 #
-# Products with a 4-byte input, of 512² to 1024² elements, with a contraction of at least
-# 8192 are split into slices of about 2048 (or longer ones, to keep the workspace within its
-# bound), even when they have enough threadgroups. All of the M1, M2, M3 Pro and M6 multiply
-# such contractions more slowly per element than shorter ones: e.g. `Float32` 512×512×16384
-# runs in 6.1 ms instead of 8.2 on the M1, 3.5 instead of 7.3 on the M2, 2.3 instead of 3.7
-# on the M3 Pro, and 2.0 instead of 5.1 on the M6. Smaller products, and ones with 2-byte
-# inputs, don't gain consistently, and larger ones (e.g. 2048×1024×4096) lose. Neither do
-# relaxed `Float32` products on the M6, which matmul2d multiplies like 2-byte ones: 512×512×16384
-# takes 1.1 ms unsplit and 1.3 in slices of 2048, and 1024×1024×8192 2.2 and 2.6 ms.
+# A contraction of at least 8192 is split further, even when the product has enough
+# threadgroups: into slices of about 2048 for products with a 4-byte input, and of about 4096
+# for 2-byte ones on the M1 and M2 generations (or longer ones, to stay within 32 slices and
+# the workspace's bound). All of the M1, M2, M2 Max, M3 Pro, M5 and M6 multiply such
+# contractions more slowly per element than shorter ones: e.g. `Float32` 512×512×16384 runs
+# in 6.1 ms instead of 8.2 on the M1, 3.5 instead of 7.3 on the M2, 2.3 instead of 3.7 on the
+# M3 Pro, and 2.0 instead of 5.1 on the M6. That holds whatever the size of the product: on
+# the M2, `Float32` 2048×1024×8192 takes 51 ms unsplit and 20 ms in 4 slices, and `Float16`
+# 400×120×32768 3.2 ms and 1.6 ms in 8; on the M6, `Float32` 300×300×32768 6.0 ms and 2.5 ms
+# in 16. Over 82 products with contractions of 2048 to 50000 per device and type, each timed
+# with up to 11 numbers of slices, this selection is on average 6-12% slower than the fastest
+# of them for `Float32` on an M1, M2, M2 Max, M5 and M6 (11-24% when only products of 512²
+# to 1024² elements were split like this), and 7-8% for `Float16` on the first three
+# (13-18% when split for their threadgroups only). The M1 is the exception for `Float32`:
+# outside of products of 512² to 1024² elements, 9 of the products are over 10% slower
+# split like this and 7 over 10% faster (250×250×32768 takes 7.4 ms unsplit and 9.9 ms in 16
+# slices), so its generation only splits that band for the length of the contraction. It
+# would rather have slices of about 1024, which the M2 Max loses with. Some products lose
+# elsewhere too: on the M6, `Float32` 512×128×32768 takes 1.1 ms in 3 slices and 2.1 ms in
+# 16, and on the M2 `Float16` 2048×2048×16384 takes 64 ms unsplit and 99 ms in 2.
+# Contractions below 8192 don't gain on average (2048×1024×4096 loses). Neither do 2-byte
+# products on the M5 and M6, and relaxed `Float32` ones there, which matmul2d multiplies like
+# 2-byte ones: on the M6, 512×512×16384 takes 1.1 ms unsplit and 1.3 in slices of 2048, and
+# 1024×1024×8192 2.2 and 2.6 ms. Other families weren't measured with 2-byte inputs and
+# don't split them for the length of the contraction either.
+#
+# A larger workspace gains little: with a bound of 128 MiB, the M2 and M5 are 1-2 points
+# closer to the fastest number of slices for `Float32`, and the M1 and M2 Max half a point
+# further from it.
 function gemm_tensor_splits(M::Integer, N::Integer, K::Integer, groups::Integer;
-                            cores::Integer, narrow::Bool = false)
+                            cores::Integer, family::Integer, narrow::Bool = false)
     maxsplits = min(32, (32 << 20) ÷ (4 * M * N), K ÷ 512)
     splits = clamp((5 * cores) ÷ groups, 1, max(maxsplits, 1))
-    if !narrow && 512 * 512 <= M * N <= 1024 * 1024 && K >= 8192
-        splits = max(splits, min(K ÷ 2048, maxsplits))
+    # the length of the slices of a long contraction, 0 to not split it for its length
+    slice = !narrow ? 2048 : family == 7 || family == 8 ? 4096 : 0
+    family == 7 && !narrow && !(512 * 512 <= M * N <= 1024 * 1024) && (slice = 0)
+    if slice != 0 && K >= 8192
+        splits = max(splits, min(K ÷ slice, maxsplits))
     end
     return splits
 end
@@ -754,7 +799,7 @@ function gemm_tensor_plan(M::Integer, N::Integer, K::Integer; family::Integer,
                           tier::Char, cores::Integer, narrow::Bool, trA::Bool, relaxed::Bool = false,
                           tile_m::Integer = 0, tile_n::Integer = 0, splits::Integer = 0)
     if tile_m == 0 || tile_n == 0
-        auto_m, auto_n = gemm_tensor_tiles(M, N; family, tier, transA = trA, narrow, relaxed)
+        auto_m, auto_n = gemm_tensor_tiles(M, N; family, tier, transA = trA, narrow, relaxed, K)
         # next to an explicit tile of 8, the selected one needs to be a multiple of 16, and
         # next to one of 64 it stays at 32, as 64×64 is always slower
         pick(given, auto) = given % 16 != 0 && auto % 16 != 0 ? 16 :
@@ -770,7 +815,7 @@ function gemm_tensor_plan(M::Integer, N::Integer, K::Integer; family::Integer,
     groups = (cld(M, tile_m * GEMM_TENSOR_WM), cld(N, tile_n * GEMM_TENSOR_WN))
     # (relaxed `Float32` operands are multiplied like 2-byte ones, see `gemm_tensor_splits`)
     if splits == 0
-        splits = gemm_tensor_splits(M, N, K, prod(groups); cores,
+        splits = gemm_tensor_splits(M, N, K, prod(groups); cores, family,
                                     narrow = narrow || relaxed && family >= 10)
     end
     ks = splits == 1 ? K : cld(cld(K, splits), GEMM_TENSOR_SPLIT_K) * GEMM_TENSOR_SPLIT_K
@@ -918,65 +963,73 @@ end
     return ntuple(c -> gemv_dot(acc[c], as[c], xs, Val(V)), Val(C))
 end
 
-@inline function simd_sum(v::Float32)
-    v += simd_shuffle_xor(v, 0x10)
-    v += simd_shuffle_xor(v, 0x08)
-    v += simd_shuffle_xor(v, 0x04)
-    v += simd_shuffle_xor(v, 0x02)
-    v += simd_shuffle_xor(v, 0x01)
-    return v
-end
-@inline simd_sum(acc::NTuple{C, Float32}) where {C} = ntuple(c -> simd_sum(acc[c]), Val(C))
+# The sum of a value over each run of `L` consecutive lanes of a simdgroup (a power of two),
+# in every lane of the run.
+@inline simd_sum(v::Float32, ::Val{1}) = v
+@inline simd_sum(v::Float32, ::Val{L}) where {L} =
+    simd_sum(v + simd_shuffle_xor(v, UInt8(L ÷ 2)), Val(L ÷ 2))
+@inline simd_sum(acc::NTuple{C, Float32}, runs::Val) where {C} =
+    ntuple(c -> simd_sum(acc[c], runs), Val(C))
 
 # `y = α·transpose(A)·x + β·y` for A stored as K×M, where y[j] is the dot product of column j
-# of A with x. A simdgroup computes `C` outputs; its lanes take `V` consecutive elements each,
-# so that it reads 32·V contiguous elements of each of its columns at a time, and it adds up
-# the lanes' sums with simdgroup shuffles. A threadgroup is a WC×WK grid of simdgroups: WC of
-# them for different columns, and WK splitting K between them, whose partial sums are added in
-# threadgroup memory.
+# of A with x. A thread accumulates `C` outputs, from `V` consecutive elements of x and of
+# their columns at a time. The 32 lanes of a simdgroup are `LC` runs of 32÷LC lanes: the
+# lanes of a run split K between them, so that they read a contiguous stretch of each of
+# their `C` columns at a time, and add up their sums with simdgroup shuffles; the runs lie
+# side by side across the outputs, so a simdgroup computes LC·C of them. With `LC = 1` all
+# lanes split K, which suits a long x. With a short one most of them would have no elements,
+# and more runs give them outputs instead. A threadgroup is a WC×WK grid of simdgroups: WC
+# of them for different columns, and WK splitting K between them, whose partial sums are
+# added in threadgroup memory.
 function gemv_t_kernel!(y, A, x, alpha::Float32, beta::Float32, M::Int32, K::Int32,
                         ld::Int32, incx::Int32, incy::Int32,
-                        ::Val{C}, ::Val{V}, ::Val{WC}, ::Val{WK}, ::Val{BETA}) where {C, V, WC, WK, BETA}
+                        ::Val{C}, ::Val{V}, ::Val{WC}, ::Val{WK}, ::Val{LC},
+                        ::Val{BETA}) where {C, V, WC, WK, LC, BETA}
+    LK = 32 ÷ LC        # the lanes of a run
     lane = Int32(thread_index_in_simdgroup()) - Int32(1)
     sg = Int32(simdgroup_index_in_threadgroup()) - Int32(1)
     wc = sg % Int32(WC); wk = sg ÷ Int32(WC)
-    tg0 = (Int32(threadgroup_position_in_grid().x) - Int32(1)) * Int32(WC * C)
-    j0 = tg0 + wc * Int32(C)
+    lc = lane ÷ Int32(LK); lk = lane % Int32(LK)
+    tg0 = (Int32(threadgroup_position_in_grid().x) - Int32(1)) * Int32(WC * LC * C)
+    j0 = tg0 + (wc * Int32(LC) + lc) * Int32(C)
 
     # past the last column, read the last one again rather than branch around the loads
     cbs = ntuple(c -> min(j0 + Int32(c - 1), M - Int32(1)) * ld, Val(C))
     acc = ntuple(_ -> 0.0f0, Val(C))
-    k = (wk * Int32(32) + lane) * Int32(V)
+    k = (wk * Int32(LK) + lk) * Int32(V)
     while k + Int32(V) <= K
         acc = gemv_t_step(acc, A, x, cbs, k, incx, Val(C), Val(V))
-        k += Int32(32 * V * WK)
+        k += Int32(LK * V * WK)
     end
     if k < K
         acc = gemv_t_step(acc, A, x, cbs, k, K, incx, Val(C), Val(V))
     end
-    acc = simd_sum(acc)
+    acc = simd_sum(acc, Val(LK))
 
     if WK == 1
+        # every lane of a run has its sums, and they share out the stores
         for c in 1:C
             j = j0 + Int32(c - 1)
-            lane == Int32(c - 1) && j < M && gemv_store!(y, j, incy, acc[c], alpha, beta, Val(BETA))
+            lk == Int32((c - 1) % LK) && j < M &&
+                gemv_store!(y, j, incy, acc[c], alpha, beta, Val(BETA))
         end
     else
-        partial = MtlThreadGroupArray(Float32, (WC * C, WK))
-        if lane == 0
+        partial = MtlThreadGroupArray(Float32, (WC * LC * C, WK))
+        if lk == 0
             for c in 1:C
-                @inbounds partial[wc * Int32(C) + Int32(c), wk + Int32(1)] = acc[c]
+                @inbounds partial[(wc * Int32(LC) + lc) * Int32(C) + Int32(c), wk + Int32(1)] = acc[c]
             end
         end
         threadgroup_barrier(MemoryFlagThreadGroup)
         t = sg * Int32(32) + lane
-        if t < Int32(WC * C)
+        while t < Int32(WC * LC * C)
             v = 0.0f0
             for q in 1:WK
                 v += @inbounds partial[t + Int32(1), q]
             end
             j = tg0 + t
             j < M && gemv_store!(y, j, incy, v, alpha, beta, Val(BETA))
+            t += Int32(32 * WC * WK)
         end
     end
     return
@@ -987,8 +1040,22 @@ end
 # reach the memory bandwidth once enough loads are in flight. For A·x, that takes 8 rows per
 # thread for tall matrices, and enough simdgroups splitting K for about 128 of them in all
 # when there are few rows. The threadgroups stay at 512 threads or fewer, which all of these
-# configurations support. The transposed kernel takes four columns per simdgroup, and splits
+# configurations support. The transposed kernel takes four columns per thread, and splits
 # them over up to 16 simdgroups, as many as leave each simdgroup two steps of its loop.
+#
+# With all 32 lanes splitting an x of up to 64 elements, most lanes of the transposed kernel
+# have no elements, and it launches 32 threads for every 4 outputs: for an x of 1, 4 and 16
+# it was 3-16×, 2.6-9× and 1.3-5.5× slower than the fastest of the tensor kernel and MPSGraph
+# on an M1, M2, M2 Max, M5 and M6. Such an x is split between only as many lanes as leave
+# each two steps of its loop (one lane up to 15 elements, 8 at 64), and the others lie side
+# by side across the outputs, as MLX's kernel has them for an x of up to 64. An x of fewer
+# than 4 elements is read whole, without the masked last step. On an M2 Max, with 2^24
+# elements of A, that takes an x of 1, 4 and 16 from 12.9, 2.3 and 0.55 ms to 0.33, 0.24 and
+# 0.18 ms for `Float32`, and from 12.6, 2.4 and 0.59 ms to 0.26, 0.11 and 0.092 ms for
+# `Float16`, 1.3-7× faster than the fastest of the tensor kernel and MPSGraph, and within
+# 16% of the fastest layout but for a `Float16` x of 1 (0.17 ms with 8 columns per thread,
+# which is slower for `Float32`). Lengths from 32, and other devices, weren't timed: the
+# layout follows the rule for the simdgroups there.
 function gemv_config(tA::Char, M::Integer, K::Integer)
     if tA === 'N'
         R = M >= 4096 ? 8 : M >= 1024 ? 4 : 1
@@ -999,14 +1066,45 @@ function gemv_config(tA::Char, M::Integer, K::Integer)
         end
         return 32 * KT, groups, (R, KT, 4)
     else
-        C, V, WC = 4, 4, 1
+        C, WC = 4, 1
+        V = clamp(K, 1, 4)
+        LK = 32                                     # the lanes that split K
+        if K <= 64
+            LK = 1
+            while 2 * LK * V * 2 <= K               # 2·LK lanes, 2 steps of V each
+                LK *= 2
+            end
+        end
+        LC = 32 ÷ LK
         WK = 1
         while WK < 16 && 2 * WK * 32 * V * 2 <= K   # 2·WK simdgroups, 2 steps of 32·V each
             WK *= 2
         end
-        return 32 * WC * WK, cld(M, WC * C), (C, V, WC, WK)
+        return 32 * WC * WK, cld(M, WC * LC * C), (C, V, WC, WK, LC)
     end
 end
+
+# A single output, `y[1] = α·Σ a[k]·x[k] + β·y[1]`, is the dot product of x with the row of A
+# (for A·x, its elements a column stride apart) or with its column (transposed). The kernels
+# above share out the outputs, so they give it a single threadgroup, and for A·x a single
+# lane of each of its simdgroups: 16 threads read all of A. The reductions of GPU arrays
+# share out the elements instead, so a long x goes to them: the sum of the products in
+# `Float32`, into an array of one element that is then scaled and combined with y. On an M2
+# Max, an x of 2^24 elements takes 0.40 ms for `Float32` and 0.21 ms for `Float16` like
+# that, where the kernels above took 121 and 108 ms for A·x and 7.8 and 6.5 ms transposed
+# (and the tensor kernel, in 512 slices, 1.4 and 1.3 ms). A kernel of our own for it, with
+# MLX's blocks of 512 threads and 32 elements each and a second one to add up their sums,
+# took as long (0.40 and 0.22 ms). `gemv_as_dot` is whether a product is run like this: one
+# with a single output, and an x long enough to make up for the three kernels that take the
+# place of one, which need about 0.03 ms for a short x there. A·x, which reads x with 16
+# threads, takes longer than that from about 16384 elements (0.065 ms), and the transposed
+# kernel, whose 512 threads all read it, from about 131072 (0.03-0.06 ms, and 0.05-0.075 ms
+# at 262144).
+gemv_as_dot(tA::Char, M::Integer, K::Integer) = M == 1 && K >= (tA === 'N' ? 16384 : 131072)
+gemv_mul(a, x) = Float32(a) * Float32(x)
+# the `n` elements of `v` that are `inc` apart, from its first (a contiguous view is an array,
+# which the reductions read faster than a stepped one)
+gemv_strided(v, inc, n) = inc == 1 ? view(v, 1:n) : view(v, range(1; step = inc, length = n))
 
 # A vector along dimension `dim` of a matrix operand, as an array starting at its first element
 # and its (positive) element stride, or `nothing`.
@@ -1041,13 +1139,31 @@ function gemv_operands(C::MtlMatrixOperand, A::MtlMatrixOperand, B::MtlMatrixOpe
     (Al === nothing || xl === nothing || yl === nothing) && return nothing
     length(first(Al)) <= typemax(Int32) || return nothing
     kernel = tA === 'N' ? gemv_n_kernel! : gemv_t_kernel!
+    # (as a dot product, A is a vector: its row, a column stride apart, or its column)
     return (; M, K, A = Al[1], ld = Al[2], x = xl[1], incx = xl[2], y = yl[1], incy = yl[2],
-            kernel, threads, groups, params)
+            kernel, threads, groups, params,
+            dot = gemv_as_dot(tA, M, K), inca = tA === 'N' ? Al[2] : 1)
 end
 supports_gemv(C, A, B, tA::Char, tB::Char) = gemv_operands(C, A, B, tA, tB) !== nothing
 
 function gemv_native!(op, alpha, beta)
     α, β = Float32(alpha), Float32(beta)
+    if op.dot
+        # (`mapreducedim!` adds to what its destination holds)
+        r = fill!(MtlVector{Float32}(undef, 1), 0.0f0)
+        a = gemv_strided(op.A, op.inca, op.K)
+        x = gemv_strided(op.x, op.incx, op.K)
+        Base.mapreducedim!(identity, +, r, Broadcast.broadcasted(gemv_mul, a, x))
+        # β = 0 doesn't read y, so that NaNs in it don't propagate
+        if iszero(β)
+            op.y .= α .* r
+        else
+            op.y .= α .* r .+ β .* op.y
+        end
+        # (the buffer is only released once the kernels that use it are done, see `free`)
+        unsafe_free!(r)
+        return
+    end
     args = (op.y, op.A, op.x, α, β, Int32(op.M), Int32(op.K), Int32(op.ld), Int32(op.incx),
             Int32(op.incy), map(Val, op.params)..., Val(!iszero(β)))
     kernel = op.kernel

@@ -626,6 +626,79 @@ end
             @test gemvtest(Float32, Float32, Float32, tA, M, K, 2, 0.5)
         end
 
+        # a short x, for which the transposed kernel lays lanes side by side across the
+        # outputs: around every change of the layout, with outputs that don't fill the last
+        # simdgroup
+        @testset "T $M×$K" for (M, K) in ((1000, 2), (131, 3), (1000, 5), (129, 8), (1000, 15),
+                                          (1000, 16), (130, 31), (1000, 32), (257, 63),
+                                          (1000, 64), (1000, 65), (5, 16), (100000, 1))
+            @test gemvtest(Float32, Float32, Float32, 'T', M, K, 2, 0.5)
+            @test gemvtest(Float16, Float16, Float16, 'T', M, K, 1, 0)
+        end
+        @test Metal.gemv_config('T', 1000, 1) == (32, 8, (4, 1, 1, 1, 32))
+        @test Metal.gemv_config('T', 1000, 3) == (32, 8, (4, 3, 1, 1, 32))
+        @test Metal.gemv_config('T', 1000, 15) == (32, 8, (4, 4, 1, 1, 32))
+        @test Metal.gemv_config('T', 1000, 16) == (32, 16, (4, 4, 1, 1, 16))
+        @test Metal.gemv_config('T', 1000, 32) == (32, 32, (4, 4, 1, 1, 8))
+        @test Metal.gemv_config('T', 1000, 64) == (32, 63, (4, 4, 1, 1, 4))
+        # (a longer x keeps all lanes along it)
+        @test Metal.gemv_config('T', 1000, 65) == (32, 250, (4, 4, 1, 1, 1))
+        @test Metal.gemv_config('T', 1000, 512) == (64, 250, (4, 4, 1, 2, 1))
+        # launch parameters that the rule doesn't select: lanes across the outputs in
+        # simdgroups that split K, or share a threadgroup
+        @testset "T, C$C.V$V.WC$WC.WK$WK.LC$LC" for (C, V, WC, WK, LC) in
+                ((4, 4, 1, 4, 8), (4, 2, 2, 2, 32), (2, 4, 2, 1, 4), (8, 1, 1, 1, 16), (4, 4, 1, 1, 2))
+            for (M, K) in ((1000, 100), (131, 9), (1, 1))
+                a = rand(Float32, K, M) .- 0.5f0; x = rand(Float32, K) .- 0.5f0
+                y0 = rand(Float32, M)
+                dy = MtlArray(y0)
+                op = Metal.gemv_operands(reshape(dy, M, 1), MtlArray(a), reshape(MtlArray(x), K, 1), 'T', 'N')
+                forced = merge(op, (; threads = 32 * WC * WK, groups = cld(M, WC * LC * C),
+                                    params = (C, V, WC, WK, LC)))
+                Metal.gemv_native!(forced, 2, 0.5)
+                @test Array(dy) ≈ 2 * (transpose(Float64.(a)) * Float64.(x)) + 0.5 * y0
+            end
+        end
+
+        # a single output with a long x is a dot product, which goes to the reductions
+        dotmin(tA) = tA == 'N' ? 16384 : 131072
+        @test !Metal.gemv_as_dot('N', 1, dotmin('N') - 1)
+        @test Metal.gemv_as_dot('N', 1, dotmin('N'))
+        @test !Metal.gemv_as_dot('T', 1, dotmin('T') - 1)
+        @test Metal.gemv_as_dot('T', 1, dotmin('T'))
+        @test Metal.gemv_as_dot('C', 1, dotmin('T'))
+        @test !Metal.gemv_as_dot('N', 2, 2^24)
+        @test !Metal.gemv_as_dot('T', 2, 2^24)
+        @testset "dot $tA 1×$K" for tA in ('N', 'T', 'C'),
+                                    K in dotmin(tA) .+ (0, 1, 100_003)
+            for (α, β) in ((1, 0), (2, 0.5))
+                @test gemvtest(Float32, Float32, Float32, tA, 1, K, α, β)
+                @test gemvtest(Float16, Float16, Float16, tA, 1, K, α, β)
+                @test gemvtest(BFloat16, Float32, Float32, tA, 1, K, α, β)
+            end
+        end
+        # the same for an x of any length, and for a strided row and x
+        @testset "dot $tA, $(strided ? "strided" : "dense")" for tA in ('N', 'T'), strided in (false, true)
+            for K in (1, 5, 1000)
+                # (the rows of Q are strided vectors, the columns of Qt ones at an offset)
+                Q = MtlArray(rand(Float32, 3, K + 1) .- 0.5f0)
+                Qt = MtlArray(rand(Float32, K + 2, 3) .- 0.5f0)
+                A = !strided ? MtlArray(rand(Float32, tA == 'N' ? (1, K) : (K, 1)) .- 0.5f0) :
+                    tA == 'N' ? view(Q, 2:2, 2:K+1) : view(Qt, 2:K+1, 2:2)
+                x, tB = strided ? (view(Q, 3:3, 1:K), 'T') :
+                                  (MtlArray(rand(Float32, K, 1) .- 0.5f0), 'N')
+                a = vec(Float64.(Array(A))); xh = vec(Float64.(Array(x)))
+                for (α, β) in ((1, 0), (2, 0.5))
+                    y0 = iszero(β) ? [NaN32] : rand(Float32, 1)
+                    dy = MtlArray(reshape(y0, 1, 1))
+                    op = Metal.gemv_operands(dy, A, x, tA, tB)
+                    Metal.gemv_native!(merge(op, (; dot = true)), α, β)
+                    ref = α * sum(a .* xh) + (iszero(β) ? 0.0 : β * y0[1])
+                    @test abs(Array(dy)[1] - ref) <= 1e-5 * (abs(α) * sum(abs.(a .* xh)) + abs(β))
+                end
+            end
+        end
+
         # views: matrices with a column stride and an offset, vectors at an offset or strided;
         # what lies outside of the destination view stays untouched
         P = MtlArray(rand(Float32, 70, 80)); p = MtlArray(rand(Float32, 200))
@@ -1007,10 +1080,16 @@ end
                           transA in (false, true))
 
             # families that weren't measured use the rules of the newest one, and the M3/M4
-            # only differ from it for 2-byte inputs
-            @test all(tiles(M, N; family, narrow, transA) == tiles(M, N; family = 11, narrow, transA)
-                      for M in dims, N in dims, family in (0, 6, 10, 12),
-                          narrow in (false, true), transA in (false, true))
+            # only differ from it for 2-byte inputs, as the M5 does, for few rows
+            @test all(tiles(M, N; family, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
+                      for M in dims, N in dims, family in (0, 6, 12),
+                          narrow in (false, true), transA in (false, true), K in (0, 4096))
+            @test all(tiles(M, N; family = 10, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
+                      for M in dims, N in dims, narrow in (false, true), transA in (false, true),
+                          K in (0, 4096) if !(narrow && 32 < M <= 256 && N >= 4M && N > 16))
+            @test tiles(256, 1024; family = 10, narrow = true) == (32, 64)
+            @test tiles(33, 4096; family = 10, narrow = true) == (32, 64)
+            @test tiles(256, 1024; family = 10) == (32, 16)
             @test all(tiles(M, N; family = 9, transA) == tiles(M, N; family = 11, transA)
                       for M in dims, N in dims, transA in (false, true))
 
@@ -1021,11 +1100,19 @@ end
                 # few columns, like a matrix-vector product
                 @test tiles(4096, 16; family) == (64, 16)
                 @test tiles(4096, 1; family, transA = true) == (old ? (8, 32) : (64, 16))
+                # (wider tiles for 2-byte inputs on the M5 and later, but for a single column)
+                @test tiles(4096, 16; family, narrow = true) == (fast ? (64, 32) : (64, 16))
+                @test tiles(4096, 2; family, narrow = true) == (fast ? (64, 32) : (64, 16))
+                @test tiles(4096, 1; family, narrow = true) == (64, 16)
                 # few rows
                 @test tiles(16, 4096; family) == (old ? (8, 16) : (16, 8))
                 @test tiles(32, 4096; family) == (old ? (32, 16) : (16, 8))
-                @test tiles(33, 4096; family) == (old ? (32, 32) : (32, 16))
-                @test tiles(256, 1024; family) == (old ? (32, 32) : (32, 16))
+                @test tiles(32, 4096; family, narrow = true) == (old ? (32, 16) : (16, 8))
+                # (the M1 wants 16×64 for 4-byte inputs)
+                @test tiles(33, 4096; family) ==
+                      (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
+                @test tiles(256, 1024; family) ==
+                      (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
                 @test tiles(256, 1024; family, narrow = true) ==
                       (old ? (32, 32) : fast ? (64, 16) : (32, 16))
                 @test tiles(257, 1024; family) == small
@@ -1038,6 +1125,16 @@ end
                 @test tiles(1023, 256; family) == small
                 # small and large products
                 @test tiles(1024, 1024; family) == small
+                # (a long contraction only changes the tile of small products of 2-byte
+                # inputs, on the M5 and later)
+                @test tiles(1024, 1024; family, K = 65536) == small
+                @test tiles(1024, 1024; family, narrow = true, K = 4095) == small
+                @test tiles(1024, 1024; family, narrow = true, K = 4096) == (fast ? (64, 32) : small)
+                @test tiles(257, 1024; family, narrow = true, K = 4096) == (fast ? (64, 32) : small)
+                @test all(tiles(M, N; family, narrow, transA, K = 65536) == tiles(M, N; family, narrow, transA)
+                          for M in dims, N in dims, narrow in (false, true), transA in (false, true)
+                              if !(fast && narrow) || M * N > 1024 * 1024 || N <= 256 && M >= 4N ||
+                                 M <= 256 && N >= 4M || M <= 32 || N <= 16)
                 @test tiles(1024, 1025; family) == (family == 7 ? (32, 64) : (32, 32))
                 @test tiles(4096, 4096; family) ==
                       (family == 7 ? (32, 64) : family == 8 ? (64, 32) : (32, 32))
@@ -1095,14 +1192,15 @@ end
         end
 
         @testset "split-K selection" begin
-            splits(M, N, K, groups; cores = 10, kw...) =
-                Metal.gemm_tensor_splits(M, N, K, groups; cores, kw...)
-            # the threadgroups of all slices stay within five per core
-            @test splits(64, 64, 65536, 2) == 25
-            @test splits(64, 64, 65536, 3) == 16
-            @test splits(64, 64, 65536, 2; cores = 8) == 20
-            @test splits(256, 256, 65536, 25) == 2
-            @test splits(256, 256, 65536, 26) == 1
+            splits(M, N, K, groups; cores = 10, family = 11, kw...) =
+                Metal.gemm_tensor_splits(M, N, K, groups; cores, family, kw...)
+            # the threadgroups of all slices stay within five per core (with 2-byte inputs on
+            # the M5 and later, which aren't split for the length of the contraction)
+            @test splits(64, 64, 65536, 2; narrow = true) == 25
+            @test splits(64, 64, 65536, 3; narrow = true) == 16
+            @test splits(64, 64, 65536, 2; narrow = true, cores = 8) == 20
+            @test splits(256, 256, 65536, 25; narrow = true) == 2
+            @test splits(256, 256, 65536, 26; narrow = true) == 1
             # slices are at least 512 long, and there are at most 32 of them
             @test splits(16, 16, 65536, 1) == 32
             @test splits(64, 64, 2048, 1) == 4
@@ -1110,16 +1208,40 @@ end
             # the workspace stays within 32 MiB
             @test splits(2048, 512, 65536, 1) == 8
             @test splits(4096, 4096, 65536, 1) == 1
-            # products of 4-byte inputs of 512² to 1024² elements with a long contraction
+            # a long contraction of a product with a 4-byte input is split into slices of
+            # about 2048, whatever its size, within 32 slices and the workspace
             @test splits(512, 512, 8192, 128) == 4
             @test splits(1024, 1024, 16384, 512) == 8
             @test splits(1024, 1024, 65536, 512) == 8
             @test splits(1024, 1024, 8191, 512) == 1
-            @test splits(512, 511, 8192, 128) == 1
-            @test splits(1024, 1025, 8192, 512) == 1
-            @test splits(512, 512, 8192, 128; narrow = true) == 1
-            # (also when the threadgroups alone would split them less)
+            @test splits(256, 256, 32768, 64) == 16
+            @test splits(128, 128, 65536, 64) == 32
+            @test splits(2048, 1024, 16384, 1024) == 4
+            @test splits(2048, 2048, 16384, 2048) == 2
+            @test splits(4096, 4096, 16384, 8192) == 1
+            # (also when the threadgroups alone would split them less, but not more)
             @test splits(1024, 256, 8192, 64; cores = 32) == 4
+            @test splits(64, 64, 8192, 2) == 16
+            # with 2-byte inputs, only on the M1 and M2 generations, into slices of about 4096
+            for family in (7, 8)
+                @test splits(512, 512, 16384, 128; narrow = true, family) == 4
+                @test splits(512, 512, 8192, 128; narrow = true, family) == 2
+                @test splits(512, 512, 8191, 128; narrow = true, family) == 1
+                @test splits(512, 512, 8192, 128; family) == 4
+            end
+            # the M1 generation only splits products of 512² to 1024² elements of 4-byte
+            # inputs for the length of their contraction
+            @test splits(1024, 1024, 16384, 512; family = 7) == 8
+            @test splits(512, 511, 8192, 128; family = 7) == 1
+            @test splits(1024, 1025, 8192, 512; family = 7) == 1
+            @test splits(256, 256, 32768, 64; family = 7) == 1
+            @test splits(2048, 1024, 16384, 1024; family = 7) == 1
+            @test splits(256, 256, 32768, 64; family = 7, narrow = true) == 8
+            @test splits(256, 256, 32768, 64; family = 8) == 16
+            for family in (0, 9, 10, 11, 12)
+                @test splits(512, 512, 16384, 128; narrow = true, family) == 1
+                @test splits(512, 512, 8192, 128; family) == 4
+            end
         end
 
         @testset "launch plan" begin
@@ -1429,7 +1551,7 @@ end
                 tier = Metal.gemm_tensor_tier()
                 tile_m, tile_n = Metal.gemm_tensor_tiles(M, N; family, tier)
                 S = Metal.gemm_tensor_splits(M, N, K, cld(M, 2tile_m) * cld(N, 2tile_n);
-                                             cores = Metal.gemm_tensor_cores())
+                                             cores = Metal.gemm_tensor_cores(), family)
                 @test S > 1
                 slices = cld(K, cld(cld(K, S), Metal.GEMM_TENSOR_SPLIT_K) * Metal.GEMM_TENSOR_SPLIT_K)
                 A = MtlArray(rand(Float32, M, K)); B = MtlArray(rand(Float32, K, N))
@@ -1456,7 +1578,7 @@ end
                     cr = MtlArray(zeros(Float32, M, N))
                     tr = Metal.gemm_tensor_tiles(M, N; family, tier, relaxed = true)
                     sr = Metal.gemm_tensor_splits(M, N, K, cld(M, 2tr[1]) * cld(N, 2tr[2]);
-                                                  cores = Metal.gemm_tensor_cores(),
+                                                  cores = Metal.gemm_tensor_cores(), family,
                                                   narrow = family >= 10)
                     @test sr > 1
                     @test Metal.@allocated(Metal.gemm_tensor!(cr, das, dbs; relaxed = true)) ==
@@ -1474,7 +1596,7 @@ end
                     c = MtlArray(zeros(Float32, m, m))
                     tm, tn = Metal.gemm_tensor_tiles(m, m; family, tier, relaxed = true)
                     s = Metal.gemm_tensor_splits(m, m, k, cld(m, 2tm) * cld(m, 2tn);
-                                                 cores = Metal.gemm_tensor_cores(),
+                                                 cores = Metal.gemm_tensor_cores(), family,
                                                  narrow = family >= 10)
                     family >= 10 || @test s > 1
                     nslices = s == 1 ? 0 : cld(k, cld(cld(k, s), Metal.GEMM_TENSOR_SPLIT_K) * Metal.GEMM_TENSOR_SPLIT_K)
