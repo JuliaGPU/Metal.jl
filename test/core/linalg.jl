@@ -1080,10 +1080,16 @@ end
                           transA in (false, true))
 
             # families that weren't measured use the rules of the newest one, and the M3/M4
-            # only differ from it for 2-byte inputs
-            @test all(tiles(M, N; family, narrow, transA) == tiles(M, N; family = 11, narrow, transA)
-                      for M in dims, N in dims, family in (0, 6, 10, 12),
-                          narrow in (false, true), transA in (false, true))
+            # only differ from it for 2-byte inputs, as the M5 does, for few rows
+            @test all(tiles(M, N; family, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
+                      for M in dims, N in dims, family in (0, 6, 12),
+                          narrow in (false, true), transA in (false, true), K in (0, 4096))
+            @test all(tiles(M, N; family = 10, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
+                      for M in dims, N in dims, narrow in (false, true), transA in (false, true),
+                          K in (0, 4096) if !(narrow && 32 < M <= 256 && N >= 4M && N > 16))
+            @test tiles(256, 1024; family = 10, narrow = true) == (64, 32)
+            @test tiles(33, 4096; family = 10, narrow = true) == (64, 32)
+            @test tiles(256, 1024; family = 10) == (32, 16)
             @test all(tiles(M, N; family = 9, transA) == tiles(M, N; family = 11, transA)
                       for M in dims, N in dims, transA in (false, true))
 
@@ -1094,11 +1100,21 @@ end
                 # few columns, like a matrix-vector product
                 @test tiles(4096, 16; family) == (64, 16)
                 @test tiles(4096, 1; family, transA = true) == (old ? (8, 32) : (64, 16))
+                # (wider tiles for 2-byte inputs on the M5 and later, but for a single column)
+                @test tiles(4096, 16; family, narrow = true) == (fast ? (64, 32) : (64, 16))
+                @test tiles(4096, 2; family, narrow = true) == (fast ? (64, 32) : (64, 16))
+                @test tiles(4096, 1; family, narrow = true) == (64, 16)
                 # few rows
                 @test tiles(16, 4096; family) == (old ? (8, 16) : (16, 8))
                 @test tiles(32, 4096; family) == (old ? (32, 16) : (16, 8))
+                @test tiles(32, 4096; family, narrow = true) == (old ? (32, 16) : (16, 8))
+                # (the M1 wants 16×64 for 4-byte inputs once `C` has over 512² elements)
                 @test tiles(33, 4096; family) == (old ? (32, 32) : (32, 16))
                 @test tiles(256, 1024; family) == (old ? (32, 32) : (32, 16))
+                @test tiles(128, 4096; family) ==
+                      (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
+                @test tiles(256, 1025; family) ==
+                      (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
                 @test tiles(256, 1024; family, narrow = true) ==
                       (old ? (32, 32) : fast ? (64, 16) : (32, 16))
                 @test tiles(257, 1024; family) == small
@@ -1111,6 +1127,16 @@ end
                 @test tiles(1023, 256; family) == small
                 # small and large products
                 @test tiles(1024, 1024; family) == small
+                # (a long contraction only changes the tile of small products of 2-byte
+                # inputs, on the M5 and later)
+                @test tiles(1024, 1024; family, K = 65536) == small
+                @test tiles(1024, 1024; family, narrow = true, K = 4095) == small
+                @test tiles(1024, 1024; family, narrow = true, K = 4096) == (fast ? (64, 32) : small)
+                @test tiles(257, 1024; family, narrow = true, K = 4096) == (fast ? (64, 32) : small)
+                @test all(tiles(M, N; family, narrow, transA, K = 65536) == tiles(M, N; family, narrow, transA)
+                          for M in dims, N in dims, narrow in (false, true), transA in (false, true)
+                              if !(fast && narrow) || M * N > 1024 * 1024 || N <= 256 && M >= 4N ||
+                                 M <= 256 && N >= 4M || M <= 32 || N <= 16)
                 @test tiles(1024, 1025; family) == (family == 7 ? (32, 64) : (32, 32))
                 @test tiles(4096, 4096; family) ==
                       (family == 7 ? (32, 64) : family == 8 ? (64, 32) : (32, 32))

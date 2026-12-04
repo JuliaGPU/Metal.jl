@@ -448,7 +448,8 @@ const GEMM_TENSOR_WN = 2
 # size class (see `gemm_tensor_tier`), `narrow` says that both inputs take at most 2 bytes
 # per element (only `Float16` was measured), `transA` that `A` is read transposed, as
 # `(K, M)`, and `relaxed` that the operands are `Float32` ones that matmul2d may round (see
-# `gemm_tensor!`).
+# `gemm_tensor!`). `K` is the length of the contraction, which one rule depends on; 0 selects
+# as for a short one.
 #
 # No single tile is good everywhere: the best one depends on the GPU generation and size, on
 # the shape of `C`, and for some shapes on the element type and on whether `A` is stored
@@ -480,8 +481,30 @@ const GEMM_TENSOR_WN = 2
 # for few rows. Families other than the M3's (Apple9) are assumed to be like the M6. On the
 # M3, 2-byte inputs with few columns want 16×16.
 #
+# From the tuning suites of an M5 (Apple10) and an M6 on macOS 27 (`Float16`, 95 shapes
+# each; geometric means off each shape's fastest tile, M5 and M6): with 2-byte inputs they
+# want wider tiles for more shapes.
+# - 64×32 for `C` with 2 to 16 columns (0.0% and 1.7%, 5.3% and 8.4% with 64×16). A single
+#   column wasn't timed with it and keeps 64×16.
+# - 64×32 for `C` with few rows on the M5 only (5.5%, 32.5% with 64×16); the M6 keeps 64×16
+#   (6.9%, 9.4% with 64×32). Measured on one device each.
+# - 64×32 for other products of up to 1024² elements once the contraction is at least 4096:
+#   over the 15 and 21 such products that were timed with several tiles, it is 1.3-3.1×
+#   faster than 32×16 on the M5 and up to 5.8× on the M6 (`Float16` 700×900×16384: 8.2 ms
+#   and 1.4 ms), where the four products of under 512² elements, which it splits into 3-5
+#   slices, run within 8% of what they did. With shorter contractions 64×32 loses (1.3-1.7×
+#   for 256³ and 384³); none between 1024 and 4096 were timed.
+# `C` with up to 32 rows keeps 16×8. 16×64 is faster for it on those two devices (4.1% and
+# 1.8%, where 16×8 is 10.3% and 4.3%), but not on an M5 with 8 GPU cores: 18.4%, hardly
+# better than the 21.0% of 16×8, with 8×4096×4096 taking 0.85 ms in place of 0.42 ms.
+#
 # The M1 and M2 differ in more ways. With up to 16 rows they want 8×16 tiles, 32×16 with up
-# to 32, and 32×32 with few rows. When `A` is stored transposed, products with few columns
+# to 32, and 32×32 with few rows. On the M1, 4-byte inputs with few rows want 16×64 once `C`
+# has over 512² elements, which is 12.7% off the fastest tile over 13 such shapes where
+# 32×32 for all of them is 27.5%. Up to 512² elements 16×64 is 1.2-1.5× slower there
+# (64×4096×4096, and 128×512 with contractions of 2048 and 8192; none between 512² and
+# 480000 elements were timed). The M2 is fastest with 32×32. When `A` is stored transposed,
+# products with few columns
 # are fastest with tiles of 8 or 16 rows; otherwise 2-byte inputs with few columns want
 # 32×32. Small products want 16×32 on the M1. Large `Float32` products want tiles of 2048
 # elements, 32×64 on the M1 and 64×32 on the M2 once `M` exceeds 2048: with 32×32, a 4096²
@@ -511,7 +534,8 @@ const GEMM_TENSOR_WN = 2
 # precision and keep its 32×16. Earlier families ignore `relaxed_precision`, so their tiles
 # don't depend on it.
 function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
-                           narrow::Bool = false, transA::Bool = false, relaxed::Bool = false)
+                           narrow::Bool = false, transA::Bool = false, relaxed::Bool = false,
+                           K::Integer = 0)
     few_rows = M <= 256 && N >= 4M
     few_cols = N <= 256 && M >= 4N
     if (family == 7 || family == 8) && tier ∉ ('p', 'g')
@@ -523,7 +547,7 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
         N <= 16 && return transA ? (8, 32) : (64, 16)
         M <= 16 && return (8, 16)
         M <= 32 && return (32, 16)
-        few_rows && return (32, 32)
+        few_rows && return family == 7 && !narrow && M * N > 512 * 512 ? (16, 64) : (32, 32)
         few_cols && return transA ? (16, 32) : narrow ? (32, 32) : (16, 64)
         M * N <= 1024 * 1024 && return family == 7 ? (16, 32) : (32, 16)
         narrow && return (32, 32)
@@ -531,12 +555,12 @@ function gemm_tensor_tiles(M::Integer, N::Integer; family::Integer, tier::Char,
         return M > 2048 ? (64, 32) : (32, 32)
     else
         fast = narrow && family != 9
-        N <= 16 && return (64, 16)
+        N <= 16 && return fast && N > 1 ? (64, 32) : (64, 16)
         M <= 32 && return (16, 8)
-        few_rows && return fast ? (64, 16) : (32, 16)
+        few_rows && return !fast ? (32, 16) : family == 10 ? (64, 32) : (64, 16)
         relaxed && family >= 10 && return (64, 32)
         few_cols && return fast ? (64, 32) : narrow ? (16, 16) : (16, 64)
-        M * N <= 1024 * 1024 && return (32, 16)
+        M * N <= 1024 * 1024 && return fast && K >= 4096 ? (64, 32) : (32, 16)
         return fast ? (64, 32) : (32, 32)
     end
 end
@@ -754,7 +778,7 @@ function gemm_tensor_plan(M::Integer, N::Integer, K::Integer; family::Integer,
                           tier::Char, cores::Integer, narrow::Bool, trA::Bool, relaxed::Bool = false,
                           tile_m::Integer = 0, tile_n::Integer = 0, splits::Integer = 0)
     if tile_m == 0 || tile_n == 0
-        auto_m, auto_n = gemm_tensor_tiles(M, N; family, tier, transA = trA, narrow, relaxed)
+        auto_m, auto_n = gemm_tensor_tiles(M, N; family, tier, transA = trA, narrow, relaxed, K)
         # next to an explicit tile of 8, the selected one needs to be a multiple of 16, and
         # next to one of 64 it stays at 32, as 64×64 is always slower
         pick(given, auto) = given % 16 != 0 && auto % 16 != 0 ? 16 :
