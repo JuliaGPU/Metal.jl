@@ -1,5 +1,5 @@
-# The products that the suites of `tiles.jl` time. They are here, and not in the script, so
-# that others can tell what it times.
+# The products that the suites of `tiles.jl` and `gemv.jl` time. They are here, and not in
+# those scripts, so that others can tell what they time.
 
 # The products of the sweep, trans, valid and splits suites of `tiles.jl`, each as
 # `(M, N, K, tA, tB)`, in the order that they are timed in.
@@ -117,6 +117,63 @@ function tile_shapes(suite)
         end
     else
         error("the $suite suite has no list of shapes")
+    end
+    return shapes
+end
+
+# the shapes of the benchmarks of the kernels, in both suites
+const GENERAL = ((1024, 1024), (4096, 4096), (16384, 16384), (65536, 4096), (4096, 65536),
+                 (256, 65536), (65536, 256))
+
+# The products of the suites of `gemv.jl`, each as `(tA, M, K, tensor)`, where `tensor` says
+# to also time the tensor kernel with explicit tiles and numbers of slices.
+function gemv_shapes(suite)
+    shapes = Tuple{Char,Int,Int,Bool}[]
+    add(tA, M, K; tensor = false) = push!(shapes, (tA, M, K, tensor))
+    if suite == "n"
+        # Few rows: on an M2 Max the kernel is slower than the GEMM one it replaced below about
+        # 1500 rows of a matrix of 2^24 elements (1×2^24 6.7×, 256×65536 2.3×), with any of its
+        # parameters, and a row count to fall back below may depend on the size.
+        for M in (1, 16, 64, 512, 1024, 1536, 2048)
+            add('N', M, 2^24 ÷ M; tensor = true)
+        end
+        for M in (1, 16, 64, 256)
+            add('N', M, 2^20 ÷ M; tensor = true)
+        end
+        # A single row around the length of x from which it goes to the reductions as a dot
+        # product (`Metal.gemv_as_dot`), where the kernel and the `dot` method cross.
+        for K in (4096, 16384, 65536)
+            add('N', 1, K)
+        end
+        # rows that don't fill the last thread's
+        for (M, K) in ((4097, 4096), (2050, 2048), (65537, 2048))
+            add('N', M, K)
+        end
+        for (M, K) in GENERAL
+            add('N', M, K)
+        end
+    elseif suite == "t"
+        # Short columns: with V elements per lane and all 32 lanes of a simdgroup splitting K,
+        # only K/V of them have any, and on an M2 Max the kernel was slower like that than the
+        # GEMM one it replaced below 64 (K = 1 3.9×, 16 2.6×). The explicit parameters include
+        # the layouts with lanes side by side across the outputs.
+        for K in (1, 4, 16, 32, 64, 128)
+            add('T', 2^24 ÷ K, K; tensor = true)
+        end
+        for K in (4, 16, 64)
+            add('T', 2^20 ÷ K, K; tensor = true)
+        end
+        # a single output, which goes to the reductions as a dot product, and three around the
+        # length of x from which it does, where the kernel and the `dot` method cross
+        add('T', 1, 2^24; tensor = true)
+        for K in (32768, 131072, 524288)
+            add('T', 1, K)
+        end
+        for (M, K) in GENERAL
+            add('T', M, K)
+        end
+    else
+        error("unknown suite $suite")
     end
     return shapes
 end
