@@ -218,7 +218,7 @@ function mpsgraph_matmul_faster(M::Integer, N::Integer, K::Integer; family::Inte
     few_cols = 16 < N <= 256 && M >= 4N
     if family == 7 || family == 8
         odd = N % 16 != 0
-        few_cols && (tier == 'g' ? !transA || (narrow && odd) : odd && M <= 32768) && return true
+        few_cols && (tier in ('p', 'g') ? !transA || (narrow && odd) : odd && M <= 32768) && return true
     else
         few_cols && !transA && !narrow && return true
     end
