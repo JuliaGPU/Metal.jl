@@ -1443,3 +1443,27 @@ end
         synchronize()
     end
 end
+
+@testset "threadgroup memory under --check-bounds=no" begin
+    # device arrays are sized with `aligned_sizeof`, which has to fold to a constant even when
+    # bounds checks are disabled; otherwise the kernel reads the element type from host memory
+    jl = Base.julia_cmd()
+    filter!(arg -> !startswith(arg, "--code-coverage"), jl.exec)
+    script = raw"""
+        using Metal
+        function kernel(a)
+            i = thread_position_in_threadgroup().x
+            s = MtlThreadGroupArray(Float32, 64)
+            s[i] = a[i]
+            threadgroup_barrier()
+            a[i] = s[i] + 1f0
+            return
+        end
+        a = Metal.ones(Float32, 64)
+        @metal threads=64 kernel(a)
+        Array(a) == fill(2f0, 64) || exit(1)
+        """
+    env = copy(ENV)
+    env["JULIA_LOAD_PATH"] = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
+    @test success(pipeline(setenv(`$jl --check-bounds=no -e $script`, env); stdout=devnull))
+end
