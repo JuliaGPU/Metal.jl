@@ -1,6 +1,6 @@
 export @metal, metalcall
 
-@public mtlconvert, mtlfunction, HostKernel, KernelState, kernel_resources
+@public mtlconvert, mtlfunction, HostKernel, KernelState, kernel_resources, kernel_pipeline
 
 
 ## high-level @metal interface
@@ -122,27 +122,13 @@ macro metal(ex...)
         error("@metal with launch=false does not support launch-time keyword arguments; use them when calling the kernel")
     end
 
-    # FIXME: macro hygiene wrt. escaping kwarg values (this broke with 1.5)
-    #        we esc() the whole thing now, necessitating gensyms...
-    @gensym f_var kernel_f kernel_args kernel_tt kernel
-
-    # convert the arguments, call the compiler and launch the kernel
-    # while keeping the original arguments alive
+    # keep the arguments alive while the kernel is compiled and launched, including the
+    # containers of splatted arguments, which the hook doesn't see
     push!(code.args,
-        quote
-            $f_var = $f
-            GC.@preserve $(vars...) $f_var begin
-                $kernel_f = $mtlconvert($f_var)
-                $kernel_args = $convert_arguments(($(var_exprs...),))
-                $kernel_tt = $argument_types($kernel_args)
-                $kernel = $mtlfunction($kernel_f, $kernel_tt;
-                                       source=$f_var, $(compiler_kwargs...))
-                if $launch
-                    $launch_kernel($kernel, ($(var_exprs...),); $(call_kwargs...))
-                end
-                $kernel
-            end
-         end)
+        :(GC.@preserve $(vars...) begin
+            $kernel_pipeline($f, $(Val(launch)), (; $(call_kwargs...)),
+                             (; $(compiler_kwargs...)), $(var_exprs...))
+        end))
 
     return esc(quote
         let
@@ -260,6 +246,33 @@ mtlconvert(arg, cce=nothing, queue=nothing) = adapt(Adaptor(cce, queue), arg)
     :(($((:(mtlconvert(args[$i])) for i in 1:fieldcount(args))...),))
 @inline @generated argument_types(args::Tuple) =
     :(Tuple{$((:(Core.Typeof(args[$i])) for i in 1:fieldcount(args))...)})
+
+"""
+    kernel_pipeline(f, Val(launch), launch_kwargs::NamedTuple, compiler_kwargs::NamedTuple,
+                    args...)::HostKernel
+
+What [`@metal`](@ref) calls: convert `f` and `args` with [`mtlconvert`](@ref), compile the
+kernel with the compiler keywords, and if `launch` is `true`, launch it with the launch
+keywords. Returns the [`HostKernel`](@ref).
+
+This function receives the callable and the arguments before conversion, so it is the place
+for packages that need to intercept a launch as a whole, e.g. rules for automatic
+differentiation, to hook into, rather than the steps it consists of.
+"""
+@inline function kernel_pipeline(f::F, ::Val{launch}, launch_kwargs::NamedTuple,
+                                 compiler_kwargs::NamedTuple,
+                                 args::Vararg{Any,N}) where {F,launch,N}
+    # keep the original arguments alive while their converted counterparts are in use
+    GC.@preserve f args begin
+        kernel_f = mtlconvert(f)
+        kernel_tt = argument_types(convert_arguments(args))
+        kernel = mtlfunction(kernel_f, kernel_tt; source=f, compiler_kwargs...)
+        if launch
+            launch_kernel(kernel, args; launch_kwargs...)
+        end
+        kernel
+    end
+end
 
 
 ## low-level kernel launch

@@ -45,6 +45,28 @@ end
     # TODO: kernel introspection
 end
 
+@testset "kernel_pipeline" begin
+    function pipeline_kernel(a, x)
+        a[thread_position_in_grid().x] = x
+        return
+    end
+    a = Metal.zeros(Int, 4)
+
+    k = Metal.kernel_pipeline(pipeline_kernel, Val(false), (;), (; maxthreads=2), a, 1)
+    @test k isa Metal.HostKernel
+    @test k.maxthreads <= 2
+    @test Array(a) == zeros(Int, 4)
+
+    k = Metal.kernel_pipeline(pipeline_kernel, Val(true), (; threads=2, groups=2), (;), a, 2)
+    @test k isa Metal.HostKernel
+    @test Array(a) == fill(2, 4)
+
+    # `@metal` routes through it, with the keywords split by kind
+    @test @metal(launch=false, maxthreads=2, pipeline_kernel(a, 3)).maxthreads <= 2
+    @metal threads=4 pipeline_kernel(a, 3)
+    @test Array(a) == fill(3, 4)
+end
+
 @testset "threadgroup size hints" begin
     # maxthreads is forwarded to the GPUCompiler target
     @test Metal.compiler_config(device(); maxthreads=256).target.maxthreads == 256
