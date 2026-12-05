@@ -3,7 +3,7 @@
 # results as an artifact. Drop this commit before the branch is merged.
 steps:
   - label: ":stopwatch: Matmul tuning, M1"
-    if: "true"
+    if: "false"
     plugins:
       - JuliaCI/julia#v1:
           version: "1.13"
@@ -24,7 +24,7 @@ steps:
     timeout_in_minutes: 180
 
   - label: ":stopwatch: Matmul tuning, M2"
-    if: "false"
+    if: "true"
     plugins:
       - JuliaCI/julia#v1:
           version: "1.13"
@@ -45,7 +45,7 @@ steps:
     timeout_in_minutes: 180
 
   - label: ":stopwatch: Matmul tuning, M6"
-    if: "false"
+    if: "true"
     plugins:
       - JuliaCI/julia#v1:
           version: "1.13"
