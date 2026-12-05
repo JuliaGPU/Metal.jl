@@ -40,6 +40,18 @@ end
         @test UInt(p + 16) % 16 == 0
     end
 
+    # showing a pointer must not message its buffer, which may already be freed
+    let a = MtlArray{Float32}(undef, 4)
+        p = pointer(a) + 8
+        handle = repr(UInt(pointer(a.data[].buffer)))
+        @test sprint(show, p) == "Metal.MtlPtr{Float32}(buffer=$handle, offset=8)"
+        @test sprint(show, a.data[]) == "Metal.Managed(buffer=$handle)"
+        Metal.unsafe_free!(a)
+        GC.gc(true)
+        @test sprint(show, p) == "Metal.MtlPtr{Float32}(buffer=$handle, offset=8)"
+        @test sprint(show, p.managed) == "Metal.Managed(buffer=$handle)"
+    end
+
     @test collect(MtlArray([1 2; 3 4])) == [1 2; 3 4]
     @test collect(mtl([1, 2, 3])) == [1, 2, 3]
     @test testf(vec, rand(Float32, 5,3))

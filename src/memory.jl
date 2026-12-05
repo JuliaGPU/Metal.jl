@@ -35,6 +35,11 @@ end
 
 Base.sizeof(managed::Managed) = sizeof(managed.buffer)
 
+# the buffer may have been released already (the array was freed), so print its handle
+# without sending it any message
+Base.show(io::IO, managed::Managed) =
+    print(io, typeof(managed), "(buffer=", repr(UInt(pointer(managed.buffer))), ")")
+
 # whether `bq` can use the buffer without first waiting for another queue
 function can_take_ownership(managed::Managed, bq::BatchedCommandQueue)
     managed.queue === bq || managed.queue === nothing || !(Base.@atomic managed.dirty)
@@ -93,6 +98,11 @@ end
 MtlPtr{T}(managed::Managed, offset=0) where {T} = MtlPtr{T}(managed.buffer, offset, managed)
 
 Base.eltype(::Type{<:MtlPtr{T}}) where {T} = T
+
+# like a `Ptr`, an `MtlPtr` can outlive the memory it points to, so don't message the buffer
+Base.show(io::IO, ptr::MtlPtr) =
+    print(io, typeof(ptr), "(buffer=", repr(UInt(pointer(ptr.buffer))),
+          ", offset=", ptr.offset % Int, ")")
 
 # limited arithmetic
 Base.:(+)(x::MtlPtr{T}, y::Integer) where {T} = MtlPtr{T}(x.buffer, x.offset+y, x.managed)
