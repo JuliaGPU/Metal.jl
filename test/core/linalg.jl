@@ -1080,10 +1080,16 @@ end
                           transA in (false, true))
 
             # families that weren't measured use the rules of the newest one, and the M3/M4
-            # only differ from it for 2-byte inputs
-            @test all(tiles(M, N; family, narrow, transA) == tiles(M, N; family = 11, narrow, transA)
-                      for M in dims, N in dims, family in (0, 6, 10, 12),
-                          narrow in (false, true), transA in (false, true))
+            # only differ from it for 2-byte inputs, as the M5 does, for few rows
+            @test all(tiles(M, N; family, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
+                      for M in dims, N in dims, family in (0, 6, 12),
+                          narrow in (false, true), transA in (false, true), K in (0, 4096))
+            @test all(tiles(M, N; family = 10, narrow, transA, K) == tiles(M, N; family = 11, narrow, transA, K)
+                      for M in dims, N in dims, narrow in (false, true), transA in (false, true),
+                          K in (0, 4096) if !(narrow && 32 < M <= 256 && N >= 4M && N > 16))
+            @test tiles(256, 1024; family = 10, narrow = true) == (32, 64)
+            @test tiles(33, 4096; family = 10, narrow = true) == (32, 64)
+            @test tiles(256, 1024; family = 10) == (32, 16)
             @test all(tiles(M, N; family = 9, transA) == tiles(M, N; family = 11, transA)
                       for M in dims, N in dims, transA in (false, true))
 
@@ -1094,11 +1100,21 @@ end
                 # few columns, like a matrix-vector product
                 @test tiles(4096, 16; family) == (64, 16)
                 @test tiles(4096, 1; family, transA = true) == (old ? (8, 32) : (64, 16))
+                # (wider tiles for 2-byte inputs on the M5 and later, but for a single column)
+                @test tiles(4096, 16; family, narrow = true) == (fast ? (64, 32) : (64, 16))
+                @test tiles(4096, 2; family, narrow = true) == (fast ? (64, 32) : (64, 16))
+                @test tiles(4096, 1; family, narrow = true) == (64, 16)
                 # few rows
                 @test tiles(16, 4096; family) == (old ? (8, 16) : (16, 8))
                 @test tiles(32, 4096; family) == (old ? (32, 16) : (16, 8))
+                @test tiles(32, 4096; family, narrow = true) == (old ? (32, 16) : (16, 8))
+                # (the M1 wants 16×64 for 4-byte inputs once `C` has over 512² elements)
                 @test tiles(33, 4096; family) == (old ? (32, 32) : (32, 16))
                 @test tiles(256, 1024; family) == (old ? (32, 32) : (32, 16))
+                @test tiles(128, 4096; family) ==
+                      (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
+                @test tiles(256, 1025; family) ==
+                      (family == 7 ? (16, 64) : old ? (32, 32) : (32, 16))
                 @test tiles(256, 1024; family, narrow = true) ==
                       (old ? (32, 32) : fast ? (64, 16) : (32, 16))
                 @test tiles(257, 1024; family) == small
@@ -1111,6 +1127,16 @@ end
                 @test tiles(1023, 256; family) == small
                 # small and large products
                 @test tiles(1024, 1024; family) == small
+                # (a long contraction only changes the tile of small products of 2-byte
+                # inputs, on the M5 and later)
+                @test tiles(1024, 1024; family, K = 65536) == small
+                @test tiles(1024, 1024; family, narrow = true, K = 4095) == small
+                @test tiles(1024, 1024; family, narrow = true, K = 4096) == (fast ? (64, 32) : small)
+                @test tiles(257, 1024; family, narrow = true, K = 4096) == (fast ? (64, 32) : small)
+                @test all(tiles(M, N; family, narrow, transA, K = 65536) == tiles(M, N; family, narrow, transA)
+                          for M in dims, N in dims, narrow in (false, true), transA in (false, true)
+                              if !(fast && narrow) || M * N > 1024 * 1024 || N <= 256 && M >= 4N ||
+                                 M <= 256 && N >= 4M || M <= 32 || N <= 16)
                 @test tiles(1024, 1025; family) == (family == 7 ? (32, 64) : (32, 32))
                 @test tiles(4096, 4096; family) ==
                       (family == 7 ? (32, 64) : family == 8 ? (64, 32) : (32, 32))
@@ -1168,14 +1194,15 @@ end
         end
 
         @testset "split-K selection" begin
-            splits(M, N, K, groups; cores = 10, kw...) =
-                Metal.gemm_tensor_splits(M, N, K, groups; cores, kw...)
-            # the threadgroups of all slices stay within five per core
-            @test splits(64, 64, 65536, 2) == 25
-            @test splits(64, 64, 65536, 3) == 16
-            @test splits(64, 64, 65536, 2; cores = 8) == 20
-            @test splits(256, 256, 65536, 25) == 2
-            @test splits(256, 256, 65536, 26) == 1
+            splits(M, N, K, groups; cores = 10, family = 11, kw...) =
+                Metal.gemm_tensor_splits(M, N, K, groups; cores, family, kw...)
+            # the threadgroups of all slices stay within five per core (with 2-byte inputs on
+            # the M5 and later, which aren't split for the length of the contraction)
+            @test splits(64, 64, 65536, 2; narrow = true) == 25
+            @test splits(64, 64, 65536, 3; narrow = true) == 16
+            @test splits(64, 64, 65536, 2; narrow = true, cores = 8) == 20
+            @test splits(256, 256, 65536, 25; narrow = true) == 2
+            @test splits(256, 256, 65536, 26; narrow = true) == 1
             # slices are at least 512 long, and there are at most 32 of them
             @test splits(16, 16, 65536, 1) == 32
             @test splits(64, 64, 2048, 1) == 4
@@ -1183,16 +1210,40 @@ end
             # the workspace stays within 32 MiB
             @test splits(2048, 512, 65536, 1) == 8
             @test splits(4096, 4096, 65536, 1) == 1
-            # products of 4-byte inputs of 512² to 1024² elements with a long contraction
+            # a long contraction of a product with a 4-byte input is split into slices of
+            # about 2048, whatever its size, within 32 slices and the workspace
             @test splits(512, 512, 8192, 128) == 4
             @test splits(1024, 1024, 16384, 512) == 8
             @test splits(1024, 1024, 65536, 512) == 8
             @test splits(1024, 1024, 8191, 512) == 1
-            @test splits(512, 511, 8192, 128) == 1
-            @test splits(1024, 1025, 8192, 512) == 1
-            @test splits(512, 512, 8192, 128; narrow = true) == 1
-            # (also when the threadgroups alone would split them less)
+            @test splits(256, 256, 32768, 64) == 16
+            @test splits(128, 128, 65536, 64) == 32
+            @test splits(2048, 1024, 16384, 1024) == 4
+            @test splits(2048, 2048, 16384, 2048) == 2
+            @test splits(4096, 4096, 16384, 8192) == 1
+            # (also when the threadgroups alone would split them less, but not more)
             @test splits(1024, 256, 8192, 64; cores = 32) == 4
+            @test splits(64, 64, 8192, 2) == 16
+            # with 2-byte inputs, only on the M1 and M2 generations, into slices of about 4096
+            for family in (7, 8)
+                @test splits(512, 512, 16384, 128; narrow = true, family) == 4
+                @test splits(512, 512, 8192, 128; narrow = true, family) == 2
+                @test splits(512, 512, 8191, 128; narrow = true, family) == 1
+                @test splits(512, 512, 8192, 128; family) == 4
+            end
+            # the M1 generation only splits products of 512² to 1024² elements of 4-byte
+            # inputs for the length of their contraction
+            @test splits(1024, 1024, 16384, 512; family = 7) == 8
+            @test splits(512, 511, 8192, 128; family = 7) == 1
+            @test splits(1024, 1025, 8192, 512; family = 7) == 1
+            @test splits(256, 256, 32768, 64; family = 7) == 1
+            @test splits(2048, 1024, 16384, 1024; family = 7) == 1
+            @test splits(256, 256, 32768, 64; family = 7, narrow = true) == 8
+            @test splits(256, 256, 32768, 64; family = 8) == 16
+            for family in (0, 9, 10, 11, 12)
+                @test splits(512, 512, 16384, 128; narrow = true, family) == 1
+                @test splits(512, 512, 8192, 128; family) == 4
+            end
         end
 
         @testset "launch plan" begin
@@ -1502,7 +1553,7 @@ end
                 tier = Metal.gemm_tensor_tier()
                 tile_m, tile_n = Metal.gemm_tensor_tiles(M, N; family, tier)
                 S = Metal.gemm_tensor_splits(M, N, K, cld(M, 2tile_m) * cld(N, 2tile_n);
-                                             cores = Metal.gemm_tensor_cores())
+                                             cores = Metal.gemm_tensor_cores(), family)
                 @test S > 1
                 slices = cld(K, cld(cld(K, S), Metal.GEMM_TENSOR_SPLIT_K) * Metal.GEMM_TENSOR_SPLIT_K)
                 A = MtlArray(rand(Float32, M, K)); B = MtlArray(rand(Float32, K, N))
@@ -1529,7 +1580,7 @@ end
                     cr = MtlArray(zeros(Float32, M, N))
                     tr = Metal.gemm_tensor_tiles(M, N; family, tier, relaxed = true)
                     sr = Metal.gemm_tensor_splits(M, N, K, cld(M, 2tr[1]) * cld(N, 2tr[2]);
-                                                  cores = Metal.gemm_tensor_cores(),
+                                                  cores = Metal.gemm_tensor_cores(), family,
                                                   narrow = family >= 10)
                     @test sr > 1
                     @test Metal.@allocated(Metal.gemm_tensor!(cr, das, dbs; relaxed = true)) ==
@@ -1547,7 +1598,7 @@ end
                     c = MtlArray(zeros(Float32, m, m))
                     tm, tn = Metal.gemm_tensor_tiles(m, m; family, tier, relaxed = true)
                     s = Metal.gemm_tensor_splits(m, m, k, cld(m, 2tm) * cld(m, 2tn);
-                                                 cores = Metal.gemm_tensor_cores(),
+                                                 cores = Metal.gemm_tensor_cores(), family,
                                                  narrow = family >= 10)
                     family >= 10 || @test s > 1
                     nslices = s == 1 ? 0 : cld(k, cld(cld(k, s), Metal.GEMM_TENSOR_SPLIT_K) * Metal.GEMM_TENSOR_SPLIT_K)
