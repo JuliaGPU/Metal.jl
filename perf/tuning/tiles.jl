@@ -1,60 +1,22 @@
 # Tile sweep of the shipped tensor kernel over fresh allocations.
-#   julia --project tiles.jl SUITE      (env T=Float32|Float16, ROUNDS=3, SHAPES=filter substring)
-# Prints `S,host,suite,T,M,N,K,tA,tB,round,tile,wall_ms,gpu_ms,ncalls`.
-# Per shape and round: one fresh allocation, tiles in shuffled order. Each tile: warm-up, then
-# NC calls per sample (NC chosen so a sample takes >= ~15 ms), best of REPS wall samples and
-# best of REPS GPU samples (command-buffer time, union of intervals).
-using Metal, Printf, Statistics, Random
-const HOST = "host"
-const REPS = parse(Int, get(ENV, "REPS", "5"))
-const ROUNDS = parse(Int, get(ENV, "ROUNDS", "3"))
-const T = eval(Symbol(get(ENV, "T", "Float32")))
-const FILTER = get(ENV, "SHAPES", "")
+#   julia --project tiles.jl SUITE      (env T=Float32|Float16, ROUNDS=3, REPS=5, SHAPES=filter substring)
+# Prints `S,suite,T,M,N,K,tA,tB,round,tile,wall_ms,ncalls`.
+# The methods of a product are timed as `common.jl` has it.
+include(joinpath(@__DIR__, "common.jl"))
 
 const TILES = [(16, 16), (16, 32), (32, 16), (32, 32), (32, 64), (64, 32), (64, 16), (16, 64),
                (32, 8), (64, 8), (16, 8), (8, 16), (8, 32), (8, 64)]
 
-function wall(f, nc)
-    best = Inf
-    for _ in 1:REPS
-        t = @elapsed begin
-            for _ in 1:nc; f(); end
-            Metal.synchronize()
-        end
-        best = min(best, t)
-    end
-    best / nc * 1e3
-end
-
-function gpu(f, nc)
-    best = Inf
-    for _ in 1:REPS
-        p = Metal.@profile begin
-            for _ in 1:nc; f(); end
-        end
-        d = p.device
-        isempty(d.start) && return NaN
-        iv = sort(collect(zip(d.start, d.stop)))
-        tot = 0.0; cs, ce = iv[1]
-        for (s, e) in iv[2:end]
-            if s > ce; tot += ce - cs; cs, ce = s, e; else; ce = max(ce, e); end
-        end
-        tot += ce - cs
-        best = min(best, tot)
-    end
-    best / nc * 1e3
-end
-
 # old (shipped) rule and the candidates; extra methods by name
 function measure(suite, M, N, K; tA = 'N', tB = 'N', tiles = TILES, extra = Pair{String,Function}[])
     label = "$(M)x$(N)x$(K)$(tA)$(tB)"
-    isempty(FILTER) || occursin(FILTER, label) || return
+    selected(label) || return
     slow = Set{String}()
     println("# shape $label load=$(round(Sys.loadavg()[1], digits=2))")
     for rnd in 1:ROUNDS
-        A = MtlArray(T.(rand(Float32, tA == 'N' ? (M, K) : (K, M)) .- 0.5f0))
-        B = MtlArray(T.(rand(Float32, tB == 'N' ? (K, N) : (N, K)) .- 0.5f0))
-        C = MtlArray(T.(rand(Float32, M, N) .- 0.5f0))
+        A = MtlArray(random(T, tA == 'N' ? (M, K) : (K, M)))
+        B = MtlArray(random(T, tB == 'N' ? (K, N) : (N, K)))
+        C = MtlArray(random(T, (M, N)))
         meths = Pair{String,Function}[]
         for (tm, tn) in tiles
             push!(meths, "$(tm)x$(tn)" => () -> Metal.gemm_tensor!(C, A, B, true, false, tA, tB; tile_m = tm, tile_n = tn))
@@ -62,43 +24,17 @@ function measure(suite, M, N, K; tA = 'N', tB = 'N', tiles = TILES, extra = Pair
         for (name, mk) in extra
             push!(meths, name => mk(C, A, B, tA, tB))
         end
-        times = Dict{String,Float64}()
-        # compile everything, then keep the GPU busy so its clocks are up before measuring
-        for (_, f) in meths; try f() catch end; end
-        Metal.synchronize()
-        t0 = time()
-        while time() - t0 < 0.3
-            last(meths[1])(); Metal.synchronize()
+        times = time_methods(meths; slow, product = "$T,$M,$N,$K") do name, (w, nc), err
+            @printf("S,%s,%s,%d,%d,%d,%c,%c,%d,%s,%.4f,%d\n", suite, T, M, N, K,
+                    tA, tB, rnd, name, w, nc)
         end
-        for (name, f) in shuffle(meths)
-            name in slow && continue
-            try
-                f(); Metal.synchronize()
-                t1 = @elapsed (f(); Metal.synchronize())
-                nc = clamp(round(Int, 0.015 / t1), 1, 64)
-                w = wall(f, nc)
-                g = gpu(f, nc)
-                times[name] = w
-                @printf("S,%s,%s,%s,%d,%d,%d,%c,%c,%d,%s,%.4f,%.4f,%d\n", HOST, suite, T, M, N, K,
-                        tA, tB, rnd, name, w, g, nc)
-            catch e
-                println("ERR,$name,$T,$M,$N,$K,", replace(sprint(showerror, e)[1:min(end, 200)], '\n' => ' '))
-            end
-            flush(stdout)
-        end
-        if rnd == 1 && !isempty(times) && !isempty(tiles)
-            best = minimum(values(times))
-            for (k, v) in times
-                v > 3best && push!(slow, k)
-            end
-        end
+        rnd == 1 && !isempty(tiles) && prune!(slow, times)
         A = B = C = nothing; GC.gc(false)
     end
 end
 
 suite = ARGS[1]
-println("# host=$HOST device=$(Metal.device().name) arch=$(Metal.device().architecture.name) cores=$(Metal.num_gpu_cores()) family=$(Metal.MTL.highest_apple_family(Metal.device())) macos=$(Metal.macos_version()) load=$(Sys.loadavg()) suite=$suite T=$T ROUNDS=$ROUNDS REPS=$REPS")
-flush(stdout)
+header(suite)
 
 if suite == "sweep"
     for n in (256, 384, 512, 768, 1000, 1024, 1536, 2048, 3000, 4096)
