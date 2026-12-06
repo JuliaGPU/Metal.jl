@@ -1,7 +1,9 @@
 # Tile sweep of the shipped tensor kernel over fresh allocations.
-#   julia --project tiles.jl SUITE      (env T=Float32|Float16, ROUNDS=3, REPS=5, SHAPES=filter substring)
-# Prints `S,suite,T,M,N,K,tA,tB,round,tile,wall_ms,ncalls`.
-# The methods of a product are timed as `common.jl` has it.
+#   julia --project tiles.jl SUITE      (env T=Float32|Float16, ROUNDS=3, REPS=5, VERIFY=1, SHAPES=filter substring)
+# Prints `S,suite,T,M,N,K,tA,tB,round,tile,wall_ms,ncalls,relerr`.
+# `relerr` is the error of the result.
+# The methods of a product are checked and timed as `common.jl` has it, which is also where
+# `relerr` is from.
 include(joinpath(@__DIR__, "common.jl"))
 
 const TILES = [(16, 16), (16, 32), (32, 16), (32, 32), (32, 64), (64, 32), (64, 16), (16, 64),
@@ -24,9 +26,10 @@ function measure(suite, M, N, K; tA = 'N', tB = 'N', tiles = TILES, extra = Pair
         for (name, mk) in extra
             push!(meths, name => mk(C, A, B, tA, tB))
         end
-        times = time_methods(meths; slow, product = "$T,$M,$N,$K") do name, (w, nc), err
-            @printf("S,%s,%s,%d,%d,%d,%c,%c,%d,%s,%.4f,%d\n", suite, T, M, N, K,
-                    tA, tB, rnd, name, w, nc)
+        errs = checked(rnd, M * N * K) ? check(meths, C, reference(A, B, tA, tB)) : Dict()
+        times = time_methods(meths; errs, slow, product = "$T,$M,$N,$K") do name, (w, nc), err
+            @printf("S,%s,%s,%d,%d,%d,%c,%c,%d,%s,%.4f,%d,%.3g\n", suite, T, M, N, K,
+                    tA, tB, rnd, name, w, nc, err)
         end
         rnd == 1 && !isempty(tiles) && prune!(slow, times)
         A = B = C = nothing; GC.gc(false)
