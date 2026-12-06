@@ -626,6 +626,79 @@ end
             @test gemvtest(Float32, Float32, Float32, tA, M, K, 2, 0.5)
         end
 
+        # a short x, for which the transposed kernel lays lanes side by side across the
+        # outputs: around every change of the layout, with outputs that don't fill the last
+        # simdgroup
+        @testset "T $M×$K" for (M, K) in ((1000, 2), (131, 3), (1000, 5), (129, 8), (1000, 15),
+                                          (1000, 16), (130, 31), (1000, 32), (257, 63),
+                                          (1000, 64), (1000, 65), (5, 16), (100000, 1))
+            @test gemvtest(Float32, Float32, Float32, 'T', M, K, 2, 0.5)
+            @test gemvtest(Float16, Float16, Float16, 'T', M, K, 1, 0)
+        end
+        @test Metal.gemv_config('T', 1000, 1) == (32, 8, (4, 1, 1, 1, 32))
+        @test Metal.gemv_config('T', 1000, 3) == (32, 8, (4, 3, 1, 1, 32))
+        @test Metal.gemv_config('T', 1000, 15) == (32, 8, (4, 4, 1, 1, 32))
+        @test Metal.gemv_config('T', 1000, 16) == (32, 16, (4, 4, 1, 1, 16))
+        @test Metal.gemv_config('T', 1000, 32) == (32, 32, (4, 4, 1, 1, 8))
+        @test Metal.gemv_config('T', 1000, 64) == (32, 63, (4, 4, 1, 1, 4))
+        # (a longer x keeps all lanes along it)
+        @test Metal.gemv_config('T', 1000, 65) == (32, 250, (4, 4, 1, 1, 1))
+        @test Metal.gemv_config('T', 1000, 512) == (64, 250, (4, 4, 1, 2, 1))
+        # launch parameters that the rule doesn't select: lanes across the outputs in
+        # simdgroups that split K, or share a threadgroup
+        @testset "T, C$C.V$V.WC$WC.WK$WK.LC$LC" for (C, V, WC, WK, LC) in
+                ((4, 4, 1, 4, 8), (4, 2, 2, 2, 32), (2, 4, 2, 1, 4), (8, 1, 1, 1, 16), (4, 4, 1, 1, 2))
+            for (M, K) in ((1000, 100), (131, 9), (1, 1))
+                a = rand(Float32, K, M) .- 0.5f0; x = rand(Float32, K) .- 0.5f0
+                y0 = rand(Float32, M)
+                dy = MtlArray(y0)
+                ops = Metal.gemv_operands(reshape(dy, M, 1), MtlArray(a), reshape(MtlArray(x), K, 1), 'T', 'N')
+                forced = merge(ops, (; threads = 32 * WC * WK, groups = cld(M, WC * LC * C),
+                                    params = (C, V, WC, WK, LC)))
+                Metal.gemv_native!(forced, 2, 0.5)
+                @test Array(dy) ≈ 2 * (transpose(Float64.(a)) * Float64.(x)) + 0.5 * y0
+            end
+        end
+
+        # a single output with a long x is a dot product, which goes to the reductions
+        dotmin(tA) = tA == 'N' ? 16384 : 131072
+        @test !Metal.gemv_as_dot('N', 1, dotmin('N') - 1)
+        @test Metal.gemv_as_dot('N', 1, dotmin('N'))
+        @test !Metal.gemv_as_dot('T', 1, dotmin('T') - 1)
+        @test Metal.gemv_as_dot('T', 1, dotmin('T'))
+        @test Metal.gemv_as_dot('C', 1, dotmin('T'))
+        @test !Metal.gemv_as_dot('N', 2, 2^24)
+        @test !Metal.gemv_as_dot('T', 2, 2^24)
+        @testset "dot $tA 1×$K" for tA in ('N', 'T', 'C'),
+                                    K in dotmin(tA) .+ (0, 1, 100_003)
+            for (α, β) in ((1, 0), (2, 0.5))
+                @test gemvtest(Float32, Float32, Float32, tA, 1, K, α, β)
+                @test gemvtest(Float16, Float16, Float16, tA, 1, K, α, β)
+                @test gemvtest(BFloat16, Float32, Float32, tA, 1, K, α, β)
+            end
+        end
+        # the same for an x of any length, and for a strided row and x
+        @testset "dot $tA, $(strided ? "strided" : "dense")" for tA in ('N', 'T'), strided in (false, true)
+            for K in (1, 5, 1000)
+                # (the rows of Q are strided vectors, the columns of Qt ones at an offset)
+                Q = MtlArray(rand(Float32, 3, K + 1) .- 0.5f0)
+                Qt = MtlArray(rand(Float32, K + 2, 3) .- 0.5f0)
+                A = !strided ? MtlArray(rand(Float32, tA == 'N' ? (1, K) : (K, 1)) .- 0.5f0) :
+                    tA == 'N' ? view(Q, 2:2, 2:K+1) : view(Qt, 2:K+1, 2:2)
+                x, tB = strided ? (view(Q, 3:3, 1:K), 'T') :
+                                  (MtlArray(rand(Float32, K, 1) .- 0.5f0), 'N')
+                a = vec(Float64.(Array(A))); xh = vec(Float64.(Array(x)))
+                for (α, β) in ((1, 0), (2, 0.5))
+                    y0 = iszero(β) ? [NaN32] : rand(Float32, 1)
+                    dy = MtlArray(reshape(y0, 1, 1))
+                    ops = Metal.gemv_operands(dy, A, x, tA, tB)
+                    Metal.gemv_native!(merge(ops, (; dot = true)), α, β)
+                    ref = α * sum(a .* xh) + (iszero(β) ? 0.0 : β * y0[1])
+                    @test abs(Array(dy)[1] - ref) <= 1e-5 * (abs(α) * sum(abs.(a .* xh)) + abs(β))
+                end
+            end
+        end
+
         # views: matrices with a column stride and an offset, vectors at an offset or strided;
         # what lies outside of the destination view stays untouched
         P = MtlArray(rand(Float32, 70, 80)); p = MtlArray(rand(Float32, 200))
