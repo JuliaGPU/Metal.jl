@@ -1,2 +1,4 @@
 results.json
 reference.json
+tuning/out/
+tuning/results.tar.gz
