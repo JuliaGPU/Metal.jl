@@ -11,7 +11,7 @@ Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 ScopedValues = "7e506255-f358-4e82-b7e4-beb19740aa63"
 
 [compat]
-AppleAccelerate = "0.6, 0.7"
+AppleAccelerate = "0.6, 0.7, 0.8"
 BFloat16s = "0.5, 0.6"
 BenchmarkTools = "1"
 Colors = "0.13"
