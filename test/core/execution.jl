@@ -1,5 +1,6 @@
 import GPUToolbox
 using Metal.MTL: MTLIndirectCommandBufferDescriptor
+using StaticArrays: MVector
 
 dummy() = return
 
@@ -880,7 +881,6 @@ end
 @testset "bounds checks keep a local array off the device heap" begin
     # the bounds error of a checked `MVector` access must not make the array escape: it
     # would then be allocated on the device heap, which a large launch exhausts
-    using StaticArrays
     function local_array(out, ns)
         j = thread_position_in_grid_1d()
         s = MVector{16, Float32}(undef)
@@ -902,6 +902,28 @@ end
     @metal threads=256 groups=cld(n, 256) local_array(out, ns)
     synchronize()
     @test Array(out) == Float32[mod1(j, 16) for j in 1:n]
+end
+
+struct ScratchArrayArgument
+    values::MVector{4,Float32}
+end
+
+@noinline scratch_array_element(scratch::ScratchArrayArgument, i::Int) =
+    @inbounds scratch.values[i]
+
+@testset "device pointers in aggregate arguments" begin
+    function read_scratch_array!(dst, src)
+        i = Int(thread_position_in_grid_1d())
+        x = @inbounds src[i]
+        scratch = ScratchArrayArgument(MVector{4,Float32}(x, x + 1f0, x + 2f0, x + 3f0))
+        @inbounds dst[i] = scratch_array_element(scratch, (i - 1) % 4 + 1)
+        return
+    end
+
+    src = MtlArray(Float32.(1:64))
+    dst = Metal.zeros(Float32, 64)
+    @metal threads=64 read_scratch_array!(dst, src)
+    @test Array(dst) == Float32[i + (i - 1) % 4 for i in 1:64]
 end
 
 @testset "exception reporting per debug level" begin

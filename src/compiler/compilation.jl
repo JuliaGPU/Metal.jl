@@ -274,6 +274,35 @@ function GPUCompiler.finish_ir!(@nospecialize(job::AnyMetalJob),
                    Tuple{CompilerJob{MetalCompilerTarget}, LLVM.Module, LLVM.Function},
                    job, mod, entry)
 
+    # A pointer to a device allocation can be hidden in a stack-passed Julia
+    # aggregate. Promote read-only fields to arguments so GPUCompiler can narrow
+    # their address spaces. Otherwise AIR reads the device address as a thread
+    # pointer.
+    if job.config.kernel &&
+       any(inst isa LLVM.StoreInst &&
+           GPUCompiler.addrspacecast_to_generic_source(inst.value_operand) !== nothing
+           for f in mod.functions for bb in f.blocks for inst in bb.instructions)
+        LLVM.PassBuilder() do pb
+            LLVM.add!(pb, LLVM.CGSCCPassManager()) do cgscc
+                LLVM.add!(cgscc, LLVM.ArgumentPromotionPass())
+            end
+            LLVM.add!(pb, LLVM.FunctionPassManager()) do fpm
+                LLVM.add!(fpm, LLVM.SROAPass())
+                LLVM.add!(fpm, LLVM.InstCombinePass())
+            end
+            LLVM.run!(pb, mod)
+        end
+        GPUCompiler.propagate_argument_address_spaces!(mod)
+        LLVM.PassBuilder() do pb
+            LLVM.target_transform_info!(pb, GPUCompiler.MetalTTI())
+            LLVM.add!(pb, LLVM.FunctionPassManager()) do fpm
+                LLVM.add!(fpm, LLVM.InferAddressSpacesPass())
+                LLVM.add!(fpm, LLVM.InstCombinePass())
+            end
+            LLVM.run!(pb, mod)
+        end
+    end
+
     # device code emits intrinsics in their newest form; rewrite them for older AIR versions.
     # this lives here, next to the emitters, so that the two change together. GPUCompiler
     # only legalizes the intrinsics it emits itself (atomics and fences).
