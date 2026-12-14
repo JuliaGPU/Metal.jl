@@ -78,3 +78,6 @@ julia = "1.10"
 
 [apps.metallib]
 submodule = "MetalLibCLI"
+
+[sources]
+GPUCompiler = {url = "https://github.com/JuliaGPU/GPUCompiler.jl", rev = "tb/private-allocations"}
