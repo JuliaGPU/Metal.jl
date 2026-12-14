@@ -13,48 +13,30 @@ Create an array local to each threadgroup launched during kernel execution.
     MtlDeviceArray(dims, ptr)
 end
 
-# get a pointer to threadgroup memory, with known (static) or zero length (dynamic)
-@generated function emit_dynamic_threadgroup_memory(::Type{T}) where {T}
-    Context() do ctx
-        T_val = convert(LLVMType, T)
-        # Define the pointer type: float addrspace(3)*
-        # This is the type of the VALUE stored in the global variable.
-        T_ptr_at_3 = LLVM.PointerType(T_val, AS.ThreadGroup)
+# get a pointer to the dynamic threadgroup memory, whose length is set at launch time
+@llvmgenerated builder function emit_dynamic_threadgroup_memory(::Type{T}
+                                                                )::Core.LLVMPtr{T,AS.ThreadGroup} where {T}
+    T_ptr = convert(LLVMType, Core.LLVMPtr{T,AS.ThreadGroup})
 
-        # Create the function
-        llvm_f, _ = create_function(T_ptr_at_3)
-
-        # Create the global variable
-        # The global itself resides in addrspace(2) and holds a value of type T_ptr_at_3
-        mod = LLVM.parent(llvm_f)
-        gv = GlobalVariable(mod, T_ptr_at_3, "dyn_threadgroup_memory", AS.Constant) # 2 = Constant Address Space
-
-        # Set Linkage and Initializer
-        linkage!(gv, LLVM.API.LLVMInternalLinkage)
-        initializer!(gv, UndefValue(T_ptr_at_3))
-
-        # Set Attributes matching your target IR
-        alignment!(gv, 8)
-        constant!(gv, true)
-        unnamed_addr!(gv, true)
-        extinit!(gv, true)
-
-        # Generate IR
-        IRBuilder() do builder
-            entry = BasicBlock(llvm_f, "entry")
-            position!(builder, entry)
-
-            # Since the Global Variable is a pointer-to-pointer (it lives in AS(2) and holds a AS(3) pointer),
-            # we must LOAD the value to get the actual pointer to shared memory.
-            # Type of gv is: T_ptr_at_3 addrspace(2)*
-
-            val = load!(builder, T_ptr_at_3, gv)
-
-            ret!(builder, val)
-        end
-
-        call_function(llvm_f, Core.LLVMPtr{T, AS.ThreadGroup})
+    # the global lives in the constant address space and holds the pointer to the threadgroup
+    # memory, which Metal binds to it (GPUCompiler emits it as an `air.global_binding`). with
+    # typed pointers, point to `T`, so that the binding describes the element type.
+    gv_typ = if supports_typed_pointers(LLVM.context())
+        LLVM.PointerType(convert(LLVMType, T), AS.ThreadGroup)
+    else
+        T_ptr
     end
+    gv = GlobalVariable(current_module(builder), gv_typ, "dyn_threadgroup_memory",
+                        AS.Constant)
+    gv.linkage = LLVM.Linkage.Internal
+    gv.initializer = UndefValue(gv_typ)
+    gv.alignment = 8
+    gv.constant = true
+    gv.unnamed_addr = LLVM.UnnamedAddr.Global
+    gv.externally_initialized = true
+
+    ptr = load!(builder, gv_typ, gv)
+    gv_typ == T_ptr ? ptr : bitcast!(builder, ptr, T_ptr)
 end
 
 
