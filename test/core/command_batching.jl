@@ -156,6 +156,20 @@ end
     end
 end
 
+@testset "closing a command encoder" begin
+    function closed_bytes(queue)
+        cmdbuf = MTL.MTLCommandBuffer(queue)
+        enc = MTL.MTLComputeCommandEncoder(cmdbuf)
+        bytes = @allocated close(enc)
+        MTL.commit!(cmdbuf)
+        MTL.wait_completed(cmdbuf)
+        return bytes
+    end
+    queue = MTL.MTLCommandQueue(device())
+    closed_bytes(queue)
+    @test closed_bytes(queue) == 0
+end
+
 @testset "committing an enqueued command buffer at the in-flight limit" begin
     function enqueued_increment_kernel(A)
         A[1] = A[1] + Int32(1)
