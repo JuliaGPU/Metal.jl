@@ -129,7 +129,7 @@ let
     filter!(arg -> !startswith(arg, "--code-coverage"), jl.exec)
     # Julia counts a compilation as a recompilation when the method instance had native code
     # before. The method instances that loading Metal invalidates are logged, so that the
-    # ones that get compiled again can be named.
+    # ones that get compiled again can be named, along with what invalidated them.
     script = raw"""
         invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
         using Metal
@@ -158,7 +158,30 @@ let
         recompile = Base.cumulative_compile_time_ns()[2] - recompile
         Base.cumulative_compile_timing(false)
         println("RECOMPILE=", recompile)
-        foreach(mi -> println("recompiled ", mi), filter(compiled, invalidated))
+
+        # the log lists the invalidated method instances before the reason, a tag. inserting
+        # a method logs intermediate tags, and ends with the method and its tag.
+        causes = IdDict{Core.MethodInstance,Any}()
+        pending = Core.MethodInstance[]
+        for (i, x) in enumerate(invalidations)
+            if x isa Core.MethodInstance
+                push!(pending, x)
+            elseif x isa String
+                insertion = x in ("jl_method_table_insert", "invalidate_mt_cache")
+                insertion && !(invalidations[i-1] isa Method) && continue
+                cause = insertion ? invalidations[i-1] : x
+                foreach(mi -> get!(causes, mi, cause), pending)
+                empty!(pending)
+            end
+        end
+        recompiled = filter(compiled, invalidated)
+        for cause in unique(map(mi -> get(causes, mi, nothing), recompiled))
+            println("invalidated by ", cause, ", and recompiled:")
+            for mi in recompiled
+                isequal(get(causes, mi, nothing), cause) && println("  ", mi)
+            end
+        end
+        isempty(recompiled) || println("load order: ", join(Base.loaded_modules_array(), ", "))
         """
     env = copy(ENV)
     env["JULIA_LOAD_PATH"] = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
