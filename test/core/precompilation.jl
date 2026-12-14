@@ -127,20 +127,49 @@ end
 let
     jl = Base.julia_cmd()
     filter!(arg -> !startswith(arg, "--code-coverage"), jl.exec)
+    # Julia counts a compilation as a recompilation when the method instance had native code
+    # before. The method instances that loading Metal invalidates are logged, so that the
+    # ones that get compiled again can be named.
     script = raw"""
+        invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
         using Metal
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
         a = MtlArray([1])
+
+        # whether `mi` has native code for the current world
+        field(x, f) = getfield(x, f, Base.isfieldatomic(typeof(x), f) ? :monotonic : :not_atomic)
+        function compiled(mi::Core.MethodInstance)
+            world = Base.get_world_counter()
+            isdefined(mi, :cache) || return false
+            ci = field(mi, :cache)
+            while true
+                field(ci, :min_world) <= world <= field(ci, :max_world) &&
+                    field(ci, :invoke) != C_NULL && return true
+                isdefined(ci, :next) || return false
+                ci = field(ci, :next)
+            end
+        end
+        invalidated = filter(!compiled, unique(filter(x -> x isa Core.MethodInstance, invalidations)))
+
         Base.cumulative_compile_timing(true)
         _, recompile = Base.cumulative_compile_time_ns()
         a .+ 1
         Metal.synchronize()
-        println("RECOMPILE=", Base.cumulative_compile_time_ns()[2] - recompile)
+        recompile = Base.cumulative_compile_time_ns()[2] - recompile
+        Base.cumulative_compile_timing(false)
+        println("RECOMPILE=", recompile)
+        foreach(mi -> println("recompiled ", mi), filter(compiled, invalidated))
         """
     env = copy(ENV)
     env["JULIA_LOAD_PATH"] = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
-    out = read(setenv(`$jl -e $script`, env), String)
+    io = IOBuffer()
+    run(pipeline(ignorestatus(setenv(`$jl -e $script`, env)); stdout=io, stderr=io))
+    out = String(take!(io))
     m = match(r"RECOMPILE=(\d+)", out)
-    @test m !== nothing && parse(Int, m.captures[1]) == 0
+    # recompilation time in nanoseconds, or -1 if the child did not report it
+    recompile = m === nothing ? -1 : parse(Int, m.captures[1])
+    @test recompile == 0
+    recompile == 0 || @error "Launching a kernel in a fresh session recompiled code, or failed:\n$out"
 end
 
 # a kernel that reaches an overlay shadowed by another one is dropped from a package image
