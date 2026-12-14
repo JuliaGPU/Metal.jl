@@ -255,6 +255,18 @@ function is_tensor_op_descriptor_constant(gv::LLVM.GlobalVariable)
     return false
 end
 
+# the storage of a tensor is sized by `finish_ir!`, which needs it in the kernel's own stack
+# slots. Julia only allocates it otherwise when the tensor escapes.
+function GPUCompiler.unsupported_allocation(@nospecialize(job::AnyMetalJob), @nospecialize(T::Type))
+    if T === TensorDescriptorStorage || T === CooperativeTensorStorage
+        return "for a tensor that escaped the kernel's stack: keep tensors within code that \
+                is inlined into the kernel, don't choose between them at run time, and \
+                don't carry them across loop iterations"
+    end
+    return invoke(GPUCompiler.unsupported_allocation,
+                  Tuple{CompilerJob{MetalCompilerTarget}, Type}, job, T)
+end
+
 function GPUCompiler.metal_global_constant_addrspace(
     @nospecialize(job::AnyMetalJob),
     @nospecialize(gv::LLVM.GlobalVariable))
@@ -1419,7 +1431,7 @@ end
 #
 # Shared storage, written once, read-only on device. The buffer is not bound to the encoder as
 # an argument (only its address travels, inside the state), so each launch declares it
-# resident — same as the malloc and exception scratch buffers.
+# resident, like the exception mailbox.
 function reloc_table_buffer(dev::MTLDevice,
                                              relocations::GPUCompiler.Relocations,
                                              label::String="kernel")
