@@ -111,6 +111,28 @@ end
     @test_throws ArgumentError bq.inflight = 0
 end
 
+@testset "retiring completed command buffers" begin
+    bq = BatchedCommandQueue(MTL.MTLCommandQueue(device()))
+    function drained_bytes(bq, n)
+        for _ in 1:n
+            cb = MTL.MTLCommandBuffer(bq.queue)
+            MTL.commit!(cb)
+            MTL.wait_completed(cb)
+            Metal.defer_cleanup!(bq, cb, Any[])
+        end
+        @test Metal.pending_cleanup_count(bq) == n
+        bytes = @allocated Metal.drain_cleanups!(bq)
+        @test Metal.pending_cleanup_count(bq) == 0
+        return bytes
+    end
+    drained_bytes(bq, 16)
+    # on Julia 1.10, checking whether a command buffer completed boxes its status (the
+    # token is stored with an abstract type), costing 16 bytes per buffer
+    if VERSION >= v"1.11"
+        @test drained_bytes(bq, 16) == drained_bytes(bq, 1)
+    end
+end
+
 @testset "committing an enqueued command buffer at the in-flight limit" begin
     function enqueued_increment_kernel(A)
         A[1] = A[1] + Int32(1)

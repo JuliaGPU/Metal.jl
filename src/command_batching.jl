@@ -754,11 +754,8 @@ function drain_cleanups!(bq::BatchedCommandQueue;
             process_freed!()
         end
         n == 0 && return
-
-        completed = cleanups[1:n]
-        deleteat!(cleanups, 1:n)
-
-        for cleanup in completed
+        for _ in 1:n
+            cleanup = popfirst!(cleanups)
             empty!(cleanup.roots)
             retire!(bq, cleanup.token)
         end
