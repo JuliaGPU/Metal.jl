@@ -296,6 +296,7 @@ mutable struct BatchedCommandQueue{B<:CommandBackend}
     owner::Task
     backend::B
     roots::Vector{Any}
+    spare_roots::Union{Nothing,Vector{Any}}
     nops::Int
     nbytes::Int
     pending_ops::Vector{Any}
@@ -323,7 +324,7 @@ function BatchedCommandQueue(queue::MTLCommandQueue;
         can_use_residency_sets(dev) && install_queue_residency!(queue, dev)
         Metal3Backend()
     end
-    BatchedCommandQueue(queue, dev, current_task(), backend, Any[], 0, 0, Any[],
+    BatchedCommandQueue(queue, dev, current_task(), backend, Any[], nothing, 0, 0, Any[],
                         Int(inflight), autoflush)
 end
 
@@ -757,6 +758,7 @@ function drain_cleanups!(bq::BatchedCommandQueue;
         for _ in 1:n
             cleanup = popfirst!(cleanups)
             empty!(cleanup.roots)
+            bq.spare_roots = cleanup.roots
             retire!(bq, cleanup.token)
         end
 
@@ -793,8 +795,8 @@ end
 # forget the operations recorded for the open batch, once the backend has submitted or
 # dropped it
 function reset_open_batch!(bq::BatchedCommandQueue)
-    bq.roots = Any[]
-    bq.pending_ops = Any[]
+    empty!(bq.roots)
+    empty!(bq.pending_ops)
     bq.nops = 0
     bq.nbytes = 0
     unregister_queue_if_idle!(bq)
@@ -815,6 +817,10 @@ function commit_batch!(bq::BatchedCommandQueue)
         roots = bq.roots
         token = commit_open_batch!(bq)
         defer_cleanup!(bq, token, roots)
+        # the submitted batch keeps its roots until it retires, so continue with the
+        # vector of a batch that did
+        bq.roots = bq.spare_roots === nothing ? Any[] : bq.spare_roots
+        bq.spare_roots = nothing
         reset_open_batch!(bq)
     end
     return

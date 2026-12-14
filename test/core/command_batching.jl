@@ -133,6 +133,29 @@ end
     end
 end
 
+@testset "a retired batch's roots are reused by the next batch" begin
+    function roots_increment_kernel(A)
+        A[1] = A[1] + Int32(1)
+        return
+    end
+    # without batching, a launch records no roots in the queue
+    if Metal.command_batching() && !Metal.profiling_command_buffers()
+        A = MtlArray(Int32[0])
+        bq = BatchedCommandQueue(MTL.MTLCommandQueue(device()); autoflush=false)
+        @metal threads=1 queue=bq roots_increment_kernel(A)
+        roots = bq.roots
+        @test !isempty(roots)
+        synchronize(bq)
+        @test Metal.pending_cleanup_count(bq) == 0
+        @metal threads=1 queue=bq roots_increment_kernel(A)
+        Metal.commit_batch!(bq)
+        @test bq.roots === roots
+        @test isempty(roots)
+        synchronize(bq)
+        @test Array(A) == Int32[2]
+    end
+end
+
 @testset "committing an enqueued command buffer at the in-flight limit" begin
     function enqueued_increment_kernel(A)
         A[1] = A[1] + Int32(1)
