@@ -61,19 +61,19 @@ julia> using Metal; Metal.versioninfo()
 macOS 27.3.0, Darwin 27.3.0
 
 Toolchain:
-- Julia: 1.13.4
+- Julia: 1.13.5
 - LLVM: 20.1.8
 - Metal: 4.1 (MSL), 2.9 (AIR), 1.2.9 (metallib)
 
 Julia packages:
-- Metal.jl: 1.12.1
-- GPUArrays: 12.2.0
-- GPUCompiler: 2.23.3
-- KernelAbstractions: 0.10.8
-- KernelInterface: 0.4.6
-- ObjectiveC: 7.2.0
-- LLVM: 10.4.3
-- LLVMDowngrader_jll: 0.12.2+0
+- Metal.jl: 1.13.0
+- GPUArrays: 12.4.0
+- GPUCompiler: 2.29.0
+- KernelAbstractions: 0.10.9
+- KernelInterface: 0.4.7
+- ObjectiveC: 7.2.1
+- LLVM: 10.11.0
+- LLVMDowngrader_jll: 0.13.0+0
 
 1 device:
 - Apple M2 Max (30 GPU cores, 64.000 KiB allocated; Apple8, Metal4 family)
