@@ -174,6 +174,30 @@ On macOS 26 and later, Metal 4's tensor operations are available as `MtlInlineTe
 keeps it in thread-local memory to be worked on before it is stored. This interface is
 experimental.
 
+The operands can also be matrices or views of them. Here one SIMD-group computes a
+16×16 tile of the product, reading only the corresponding rows of `A` and columns of `B`.
+
+```julia
+function tile_product!(C, A, B, rows, cols)
+    op = TensorOpsMatmul2D(matmul2d_descriptor(16, 16), Val(1))
+    op(view(A, rows, :), view(B, :, cols), MtlInlineTensor(C))
+    return
+end
+
+a = rand(Float32, 32, 20)
+b = rand(Float32, 20, 32)
+c = Metal.zeros(Float32, 16, 16)
+rows, cols = 3:18, 5:20
+@metal threads=32 tile_product!(c, MtlArray(a), MtlArray(b), rows, cols)
+Array(c) ≈ a[rows, :] * b[:, cols]    # true
+```
+
+`A` and `B` can be device or threadgroup matrices, including arguments that
+KernelAbstractions marks `@Const`. A view keeps its parent's leading dimension and must
+index each dimension with a unit range such as `3:18` or `:`. The destination is always
+a tensor. All threads of the participating SIMD-groups have to call the operation
+together. See [`TensorOpsMatmul2D`](@ref) for the details.
+
 
 ## Threadgroup size hints
 

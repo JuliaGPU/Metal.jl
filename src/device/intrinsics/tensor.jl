@@ -388,6 +388,47 @@ matmul2d_descriptor(m::Integer, n::Integer, k::Integer = -1;
                         Int8(relaxed_precision), mode)
 
 
+## operands
+
+# What `TensorOpsMatmul2D` takes as its left and right operands, besides tensors: device
+# and threadgroup matrices, read-only ones (`Const`, as KernelAbstractions' `@Const` makes
+# them), and views of either with a unit range per dimension.
+#
+# A tensor descriptor cannot say that its memory is read-only: Apple's front end emits the
+# same intrinsics for a `tensor<device const half, ...>`, only marking the kernel argument
+# `air.read`, and its matmul2d does not take such a tensor. So the operation converts these
+# operands itself, where they are only read, rather than offering a constructor that turns a
+# `Const` array into a tensor that could also be written to.
+#
+# Like the tensors themselves, these are indexed with `Int32`s, so the parent of a view has
+# to fit those too, however small the view (a precondition of the caller, which is not
+# checked).
+const TensorMatrix{T} = Union{MtlDeviceMatrix{T, AS.Device},
+                              MtlDeviceMatrix{T, AS.ThreadGroup},
+                              Const{T, 2, AS.Device}, Const{T, 2, AS.ThreadGroup}}
+const TensorMatrixView{T} =
+    SubArray{T, 2, <:TensorMatrix{T}, <:Tuple{AbstractUnitRange, AbstractUnitRange}}
+
+@inline tensor_operand(t::MtlInlineTensor{<:Any, 2}) = t
+@inline tensor_operand(A::TensorMatrix) = MtlInlineTensor(A isa Const ? A.a : A)
+# (a slice of the whole parent, which keeps its leading dimension as the column stride; an
+# empty range can start anywhere, even outside of the parent, so its slice starts at 1)
+@inline function tensor_operand(X::TensorMatrixView)
+    origin = map(r -> isempty(r) ? 1 : Int(first(r)), parentindices(X))
+    return view(tensor_operand(parent(X)), origin, size(X))
+end
+@inline tensor_operand(_) = unsupported_tensor_operand()
+
+@inline tensor_operand_eltype(
+        X::Union{MtlInlineTensor{<:Any, 2}, TensorMatrix, TensorMatrixView}) = eltype(X)
+@inline tensor_operand_eltype(_) = unsupported_tensor_operand()
+
+@device_function @inline function unsupported_tensor_operand()
+    @static_assert(false, "matmul2d expects a 2-D inline tensor, a device or threadgroup matrix, or a view of such a matrix with a unit range per dimension.")
+    throw(nothing)
+end
+
+
 ## matmul2d run (inline-tensor → inline-tensor variant).
 
 const TENSOR_DESC_INLINE = Int32(2)   # `__tensor_ops_tensor_descriptor_type::tensor_inline`
@@ -408,9 +449,9 @@ tensorops_AS_prefix(::Val{AS.ThreadGroup}) = "tg"
 """
     TensorOpsMatmul2D{DESC, NSIMD}
 
-A matrix multiplication with Metal 4 tensor operations (MSL's `tensor_ops::matmul2d`), on
-[`MtlInlineTensor`](@ref)s. `DESC` is a [`matmul2d_descriptor`](@ref), and `NSIMD` the number
-of SIMD-groups that execute the operation together (`execution_simdgroups<N>` in MSL).
+A matrix multiplication with Metal 4 tensor operations (MSL's `tensor_ops::matmul2d`).
+`DESC` is a [`matmul2d_descriptor`](@ref), and `NSIMD` the number of SIMD-groups that
+execute the operation together (`execution_simdgroups<N>` in MSL).
 
 Construct it with `TensorOpsMatmul2D(desc, Val(NSIMD))`, and call it to compute `C = A*B` (or
 `C += A*B` with `mode = matmul2d_multiply_accumulate`):
@@ -422,6 +463,25 @@ op(A, B, C)            # C[64, 32] = A[64, K] * B[K, 32]
 
 All threads of those SIMD-groups have to make the call. With `NSIMD = 1` each SIMD-group
 computes a tile of its own, so a threadgroup can hold any number of them.
+
+The operands `A` and `B` are each one of:
+
+- a 2-D [`MtlInlineTensor`](@ref), or a view of one;
+- a device or threadgroup matrix, including a read-only one such as an argument that
+  KernelAbstractions marks `@Const`;
+- a 2-D view of such a matrix with a unit range per dimension, e.g.
+  `op(view(A, rows, :), view(B, :, cols), C)`.
+
+Their element types are those matmul2d supports, and they need not be the same. A matrix or
+view is read with the layout of the (parent) matrix, i.e. with its leading dimension as the
+column stride. Other operands, such as stepped ranges or transposed matrices, are rejected
+when the kernel is compiled. The destination `C` is always an `MtlInlineTensor` (or an
+[`MtlCooperativeTensor`](@ref)).
+
+For a matrix operand, the caller has to make sure that the dimensions and the number of
+elements of the whole matrix (the parent, for a view) fit in an `Int32`, even when only a
+small tile of it is used. Its extents are narrowed to `Int32` without a range check, and
+nothing checks the number of elements either.
 
 The operands may be smaller than the descriptor's tile, as at the edge of a matrix: the
 operation then only reads and writes what is there. Passing operands of full size as views of
@@ -440,7 +500,8 @@ apple_descriptor(d::matmul2d_descriptor) =
 TensorOpsMatmul2D(desc::matmul2d_descriptor, ::Val{NSIMD}) where {NSIMD} =
     TensorOpsMatmul2D{desc, Int32(NSIMD)}()
 
-@device_function @inline @generated function (::TensorOpsMatmul2D{DESC, NSIMD})(
+@device_function @inline @generated function run_matmul2d(
+        ::TensorOpsMatmul2D{DESC, NSIMD},
         A::MtlInlineTensor{TA, 2, AA, EA},
         B::MtlInlineTensor{TB, 2, AB, EB},
         C::MtlInlineTensor{TC, 2, AC, EC}) where {DESC, NSIMD, TA, TB, TC, AA, AB, AC,
@@ -491,20 +552,23 @@ tensorops_datatype(::Type{UInt8})    = Int32(0x00000008)
 tensorops_datatype(::Type{Int32})    = Int32(0x20000020)
 
 """
-    MtlCooperativeTensor{T}(op::TensorOpsMatmul2D, A::MtlInlineTensor, B::MtlInlineTensor)
+    MtlCooperativeTensor{T}(op::TensorOpsMatmul2D, A, B)
 
 A destination for `op(A, B, C)` in thread-local memory (MSL's `cooperative_tensor`), with
-element type `T`. Its elements are divided over the threads that execute `op`, in a way
-that is up to the implementation, so that a product can be worked on where it was computed,
-without a round trip through threadgroup or device memory. Apple calls this postfix fusion.
+element type `T`, for operands `A` and `B` like those `op` takes. Its elements are divided
+over the threads that execute `op`, in a way that is up to the implementation, so that a
+product can be worked on where it was computed, without a round trip through threadgroup or
+device memory. Apple calls this postfix fusion.
 
 Each thread sees its own share of the elements: `length(t)` slots, of which those with
 `isassigned(t, i)` hold an element, read and written with `t[i]`. Two cooperative tensors
 made for the same `op`, operands and element type hold the same elements at the same
 indices. Apple's implementation does the same for tensors of different element types, but
-doesn't document that. `copyto!(t, src)` loads a tensor from memory and `copyto!(dst, t)`
-stores one, which is faster than doing so element by element; both have to be called by all
-threads that execute `op`, like `op` itself.
+doesn't document that. `copyto!(t, src)` loads `t` from an [`MtlInlineTensor`](@ref) `src`,
+and `copyto!(dst, t)` stores it to an `MtlInlineTensor` `dst`. Both take a 2-D tensor of the
+element type `T` of the cooperative tensor, also when `op` reads its operands from matrices,
+and are faster than copying element by element. Both have to be called by all threads that
+execute `op`, like `op` itself.
 
 ```julia
 # C = α * A*B + β * C
@@ -541,9 +605,12 @@ end
 cooperative_datatypes(T, TA, TB) =
     (tensorops_datatype(TB), tensorops_datatype(TA), tensorops_datatype(T))
 
-@device_function @inline @generated function MtlCooperativeTensor{T}(
-        ::TensorOpsMatmul2D{DESC, NSIMD},
-        ::MtlInlineTensor{TA, 2}, ::MtlInlineTensor{TB, 2}) where {T, DESC, NSIMD, TA, TB}
+@inline MtlCooperativeTensor{T}(op::TensorOpsMatmul2D, A, B) where {T} =
+    cooperative_tensor(T, op, tensor_operand_eltype(A), tensor_operand_eltype(B))
+
+@device_function @inline @generated function cooperative_tensor(
+        ::Type{T}, ::TensorOpsMatmul2D{DESC, NSIMD},
+        ::Type{TA}, ::Type{TB}) where {T, DESC, NSIMD, TA, TB}
     prefix = cooperative_prefix(DESC)
     types = cooperative_datatypes(T, TA, TB)
     quote
@@ -640,7 +707,8 @@ end
 end
 
 # matmul2d into a cooperative tensor made for this operation and these element types
-@device_function @inline @generated function (::TensorOpsMatmul2D{DESC, NSIMD})(
+@device_function @inline @generated function run_matmul2d(
+        ::TensorOpsMatmul2D{DESC, NSIMD},
         A::MtlInlineTensor{TA, 2, AA, EA},
         B::MtlInlineTensor{TB, 2, AB, EB},
         C::MtlCooperativeTensor{TC, DESC, NSIMD, TA, TB}) where {DESC, NSIMD, TA, TB, TC, AA, AB,
@@ -666,3 +734,7 @@ end
         return nothing
     end
 end
+
+
+@inline (op::TensorOpsMatmul2D)(A, B, C::Union{MtlInlineTensor, MtlCooperativeTensor}) =
+    run_matmul2d(op, tensor_operand(A), tensor_operand(B), C)

@@ -1066,6 +1066,159 @@ end
                 @test isapprox(Array(C), transpose(a) * b; rtol=1f-4)
             end
         end
+        ## the operands can be read-only matrices, as KernelAbstractions' `@Const` makes
+        ## them, and views of these with unit ranges, which are read as slices of a tensor
+        ## of the parent: C[1:m, 1:n] += A[rows, ks] * B[ks, cols]
+        @testset "matrix operands" begin
+            function const_view_product(C, A, B, rows, ks, cols, ::Val{COOP}) where {COOP}
+                vA = view(Base.Experimental.Const(A), rows, ks)
+                vB = view(Base.Experimental.Const(B), ks, cols)
+                desc = Metal.matmul2d_descriptor(16, 16;
+                                                 mode = Metal.matmul2d_multiply_accumulate)
+                matmul = Metal.TensorOpsMatmul2D(desc, Val(1))
+                tC = view(Metal.MtlInlineTensor(C), (1, 1), (length(rows), length(cols)))
+                if COOP
+                    acc = Metal.MtlCooperativeTensor{Float32}(matmul, vA, vB)
+                    copyto!(acc, tC)
+                    matmul(vA, vB, acc)
+                    copyto!(tC, acc)
+                else
+                    matmul(vA, vB, tC)
+                end
+                return
+            end
+            const_view_air(coop) = sprint() do io
+                Op = MtlDeviceMatrix{Float16, 1}
+                R = UnitRange{Int}
+                Metal.code_air(io, const_view_product,
+                               Tuple{Mat, Op, Op, R, R, R, Val{coop}};
+                               kernel=true, macos=v"27", dump_module=true)
+            end
+            @testset "AIR, $(coop ? "cooperative" : "tensor") destination" for
+                    coop in (false, true)
+                ir = const_view_air(coop)
+                # (a tensor of each parent and a slice of it; none for a cooperative tensor)
+                m = match(r"(%\d+) = call i64 @metal\.tensor_descriptor_size\.r2\(\)", ir)
+                @test m !== nothing && count("alloca i8, i64 $(m[1]), align 8", ir) == 6
+                @test count(r"call void @air\.init_strided_private_tensor\.i32\.global\(", ir) == 3
+                @test count(r"call void @air\.slice_private_tensor_private_tensor\.s\.i32\(", ir) == 3
+                @test occursin(coop ? "call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f16_dv_f16_f32_v2(" :
+                                      "call void @__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32_v2(", ir)
+            end
+            ## (also of threadgroup memory)
+            function threadgroup_const_product(C, B)
+                buf = MtlThreadGroupArray(Float16, (16, 16))
+                matmul = Metal.TensorOpsMatmul2D(Metal.matmul2d_descriptor(16, 16), Val(1))
+                vbuf = view(Base.Experimental.Const(buf), 1:8, :)
+                matmul(vbuf, B, Metal.MtlInlineTensor(C))
+                return
+            end
+            @testset "threadgroup AIR" begin
+                ir = sprint() do io
+                    Metal.code_air(io, threadgroup_const_product,
+                                   Tuple{Mat, MtlDeviceMatrix{Float16, 1}}; kernel=true,
+                                   macos=v"27", dump_module=true)
+                end
+                @test occursin("call void @air.init_strided_private_tensor.i32.local(", ir)
+                @test occursin("call void @__tensorops_impl_matmul2d_op_run_dv_f16_tg_f16_dv_f32_v2(", ir)
+            end
+            if Metal.tensor_matmul_capable()
+                @testset "$rows×$ks×$cols, $(coop ? "cooperative" : "tensor")" for
+                        coop in (false, true),
+                        (rows, ks, cols) in (
+                            (1:16, 1:16, 1:16),
+                            # (an origin past the first row, column or element of K)
+                            (3:18, 1:16, 1:16), (1:16, 5:20, 1:16), (1:16, 1:16, 7:22),
+                            # (small tiles, and K not a multiple of 16)
+                            (9:21, 4:24, 2:12), (1:1, 1:1, 1:1), (5:20, 2:34, 3:18),
+                            # (all of a dimension)
+                            (3:18, Colon(), 1:16),
+                            # (no K, which leaves the destination as it was, also with empty
+                            # ranges that start outside of the operands)
+                            (2:14, 1:0, 3:9), (2:14, 0:-1, 3:9),
+                            (2:14, typemax(Int):typemax(Int)-1, 3:9))
+                    # (parents larger than the views, so that their leading dimension is not
+                    # the height of the view)
+                    a = Float16.(rand(-2:2, 40, 50)); b = Float16.(rand(-2:2, 50, 40))
+                    c = Float32.(rand(-3:3, 16, 16))
+                    A, B, C = MtlArray(a), MtlArray(b), MtlArray(c)
+                    @metal threads=32 const_view_product(C, A, B, rows, ks, cols, Val(coop))
+                    ref = copy(c)
+                    ref[1:length(rows), 1:length(cols)] .+=
+                        Float32.(a[rows, ks]) * Float32.(b[ks, cols])
+                    # (also outside of the destination tile; the operands are left alone)
+                    @test Array(C) == ref
+                    @test Array(A) == a && Array(B) == b
+                end
+                # (whole matrices, and operands of different element types)
+                function mixed_product(C, A, B)
+                    desc = Metal.matmul2d_descriptor(16, 16)
+                    matmul = Metal.TensorOpsMatmul2D(desc, Val(1))
+                    vB = view(Base.Experimental.Const(B), 3:22, :)
+                    matmul(A, vB, Metal.MtlInlineTensor(C))
+                    return
+                end
+                @testset "whole and mixed" begin
+                    a = Float16.(rand(-2:2, 16, 20)); b = Float32.(rand(-2:2, 30, 16))
+                    C = MtlArray(fill(-99f0, 16, 16))
+                    @metal threads=32 mixed_product(C, MtlArray(a), MtlArray(b))
+                    @test Array(C) == Float32.(a) * b[3:22, :]
+                end
+                # (a tensor next to a view, also for a cooperative destination)
+                function tensor_view_product(C, A, B, ::Val{COOP}) where {COOP}
+                    desc = Metal.matmul2d_descriptor(16, 16)
+                    matmul = Metal.TensorOpsMatmul2D(desc, Val(1))
+                    tA, vB = Metal.MtlInlineTensor(A), view(B, 3:22, :)
+                    tC = Metal.MtlInlineTensor(C)
+                    if COOP
+                        acc = Metal.MtlCooperativeTensor{Float32}(matmul, tA, vB)
+                        matmul(tA, vB, acc)
+                        copyto!(tC, acc)
+                    else
+                        matmul(tA, vB, tC)
+                    end
+                    return
+                end
+                @testset "tensor and view, $(coop ? "cooperative" : "tensor")" for
+                        coop in (false, true)
+                    a = Float16.(rand(-2:2, 16, 20)); b = Float16.(rand(-2:2, 30, 16))
+                    C = MtlArray(fill(-99f0, 16, 16))
+                    A, B = MtlArray(a), MtlArray(b)
+                    @metal threads=32 tensor_view_product(C, A, B, Val(coop))
+                    @test Array(C) == Float32.(a) * Float32.(b[3:22, :])
+                end
+            end
+            ## other operands are rejected when compiling
+            let C = MtlArray(zeros(Float32, 16, 16)), A = MtlArray(zeros(Float16, 16, 16)),
+                B = MtlArray(zeros(Float16, 16, 16))
+                stepped_operand(C, A, B) =
+                    const_view_product(C, A, B, 1:2:15, 1:16, 1:16, Val(false))
+                function wrapped_operand(C, A, B)
+                    desc = Metal.matmul2d_descriptor(16, 16)
+                    matmul = Metal.TensorOpsMatmul2D(desc, Val(1))
+                    matmul(transpose(A), B, Metal.MtlInlineTensor(C))
+                    return
+                end
+                function vector_operand(C, A, B)
+                    desc = Metal.matmul2d_descriptor(16, 16)
+                    matmul = Metal.TensorOpsMatmul2D(desc, Val(1))
+                    acc = Metal.MtlCooperativeTensor{Float32}(matmul, view(A, :, 1), B)
+                    matmul(A, B, acc)
+                    return
+                end
+                @testset "rejected: $f" for
+                        f in (stepped_operand, wrapped_operand, vector_operand)
+                    err = try
+                        @metal launch=false f(C, A, B)
+                        nothing
+                    catch err
+                        err
+                    end
+                    @test err isa Metal.InvalidIRError
+                    @test occursin("unit range per dimension", sprint(showerror, err))
+                end
+            end
+        end
 
         @testset "tile selection" begin
             tiles(M, N; family, tier = 'g', kw...) = Metal.gemm_tensor_tiles(M, N; family, tier, kw...)
