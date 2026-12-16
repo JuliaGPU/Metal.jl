@@ -132,6 +132,17 @@ end
     end
 end
 
+@testset "MtlDeviceArray constructors" begin
+    ptr = reinterpret(Core.LLVMPtr{Float32,Metal.AS.Device}, C_NULL)
+    # dimensions of different integer types
+    for dims in ((2, 3), (UInt8(2), UInt8(3)), (Int32(2), UInt8(3)))
+        @test size(MtlDeviceArray(dims, ptr)) === (2, 3)
+        @test size(MtlDeviceArray{Float32}(dims, ptr)) === (2, 3)
+        @test size(MtlDeviceArray{Float32,2}(dims, ptr)) === (2, 3)
+        @test size(MtlDeviceArray{Float32,2,Metal.AS.Device}(dims, ptr)) === (2, 3)
+    end
+end
+
 @testset "copyto!" begin
     @testset "$S" for S in [Metal.PrivateStorage, Metal.SharedStorage]
         @testset "$T" for T in [Float16, Float32, Bool, Int16, Int32, Int64, Int8, UInt16, UInt32, UInt64, UInt8]
