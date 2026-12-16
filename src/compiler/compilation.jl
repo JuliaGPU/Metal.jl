@@ -928,8 +928,8 @@ function air_verifier_errors(air::Vector{UInt8})
         try
             proc, out = run_tool(cmd)
             success(proc) && return nothing
-            msg = replace(strip(out), path => "the kernel's AIR")
-            isempty(msg) ? "metal-opt failed with exit code $(proc.exitcode)" : msg
+            text = replace(strip(out), path => "the kernel's AIR")
+            isempty(text) ? "metal-opt failed with exit code $(proc.exitcode)" : text
         catch err
             "Failed to run metal-opt: $(sprint(showerror, err))"
         end
@@ -1038,8 +1038,9 @@ function backend_config(config::CompilerConfig, family::Int, macos::VersionNumbe
     end
     fields = NamedTuple{fieldnames(MetalCompilerTarget)}(
         map(f -> getfield(target, f), fieldnames(MetalCompilerTarget)))
-    target = MetalCompilerTarget(; merge(fields, versions, (; apple_family=family))...)
-    return CompilerConfig(config; target)
+    return CompilerConfig(config;
+                          target=MetalCompilerTarget(; merge(fields, versions,
+                                                             (; apple_family=family))...))
 end
 
 # the descriptor that makes `applegpu-nt` compile the pipeline of function `entry`
@@ -1115,19 +1116,19 @@ function check_backend(@nospecialize(job::CompilerJob), art, targets::Vector{Bac
     end
 
     # compile each configuration that differs from the job's
-    compiled = map(collect(values(configs))) do (config, ts)
+    derived = map(collect(values(configs))) do (config, ts)
         target = config.target
         target === job.config.target && return (; config, ts, art)
-        derived = try
+        kernel = try
             emit_metallib(CompilerJob(job.source, config, job.world))
         catch err
             error("""Compiling the kernel for the back-end check of $(join(ts, ", ")) (Apple$(target.apple_family), macOS $(target.macos), AIR $(target.air), Metal $(target.metal)) failed:
                      $(sprint(showerror, err))""")
         end
-        (; config, ts, art=derived)
+        (; config, ts, art=kernel)
     end
     # (also for the files that reproduce a failure)
-    compiled = map(c -> merge(c, (; art=link_tensorops_runtime(c.art))), compiled)
+    compiled = map(c -> merge(c, (; art=link_tensorops_runtime(c.art))), derived)
 
     failures = String[]
     mktempdir() do dir
@@ -1135,11 +1136,11 @@ function check_backend(@nospecialize(job::CompilerJob), art, targets::Vector{Bac
         # 1.10, waiting for a process doesn't wait for its output to be copied to a buffer.
         checks = []
         try
-            for (i, (; ts, art)) in enumerate(compiled)
+            for (i, c) in enumerate(compiled)
                 lib, json = joinpath(dir, "kernel$i.metallib"), joinpath(dir, "kernel$i.mtlp-json")
-                write(lib, art.metallib)
-                write(json, pipeline_script(art.entry))
-                for t in ts
+                write(lib, c.art.metallib)
+                write(json, pipeline_script(c.art.entry))
+                for t in c.ts
                     version = "$(t.macos.major).$(t.macos.minor)"
                     n = length(checks) + 1
                     bin, log = joinpath(dir, "check$n.bin"), joinpath(dir, "check$n.log")
@@ -1162,20 +1163,21 @@ function check_backend(@nospecialize(job::CompilerJob), art, targets::Vector{Bac
         dumps = Dict{Int,Vector{String}}()
         for (; i, t, proc, log) in checks
             success(proc) && continue
-            (; config, art) = compiled[i]
+            (; config) = compiled[i]
+            kernel = compiled[i].art
             msg = strip(read(log, String))
             aborted = proc.termsignal == 6  # SIGABRT, from LLVM's fatal error handler
             # the offline back end can't encode floating-point `os_log` arguments, which
             # the one in the OS can
-            if aborted && art.loggingEnabled &&
+            if aborted && kernel.loggingEnabled &&
                any(==("LLVM ERROR: Failed to encode."), eachline(IOBuffer(msg)))
-                @debug "Skipping the back-end check of $(art.entry) for $t, which can't encode its logging calls"
+                @debug "Skipping the back-end check of $(kernel.entry) for $t, which can't encode its logging calls"
                 continue
             end
 
             ll_file, air_file, metallib_file, json_file = get!(dumps, i) do
-                dump_artifacts(".ll" => art.ir, ".air" => art.air, ".metallib" => art.metallib,
-                               ".mtlp-json" => pipeline_script(art.entry))
+                dump_artifacts(".ll" => kernel.ir, ".air" => kernel.air, ".metallib" => kernel.metallib,
+                               ".mtlp-json" => pipeline_script(kernel.entry))
             end
             target = config.target
             version = "$(t.macos.major).$(t.macos.minor)"
