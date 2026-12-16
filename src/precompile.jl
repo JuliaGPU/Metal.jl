@@ -31,6 +31,13 @@ end
         # relocation tables) is kept out of the image below and by `mtlfunction`.
         mtlfunction(identity, Tuple{Nothing})
 
+        # reflection compiles with stages of its own, which launches don't run
+        let job = CompilerJob(methodinstance(typeof(identity), Tuple{Nothing}),
+                              compiler_config(device()))
+            GPUCompiler.code_llvm(devnull, job)
+            GPUCompiler.code_native(devnull, job)
+        end
+
         # the rest launches kernels
         can_launch = can_precompile_launches()
 
