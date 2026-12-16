@@ -87,6 +87,13 @@ function Metal.GPUCompiler.uses_exception_sites(@nospecialize(job::Metal.MetalCo
     late_calls[] += 1
     @invoke Metal.GPUCompiler.uses_exception_sites(job::Metal.AnyMetalJob)
 end
+# (called by Metal.jl's lookup of compiled kernels)
+function Metal.GPUCompiler.cached_results(::Type{Metal.MetalResults},
+                                          @nospecialize(job::Metal.MetalCompilerJob))
+    late_calls[] += 1
+    invoke(Metal.GPUCompiler.cached_results,
+           Tuple{Type{Metal.MetalResults}, Metal.GPUCompiler.CompilerJob}, Metal.MetalResults, job)
+end
 
 # an IO type the compiler's world doesn't know
 struct LateIO <: IO

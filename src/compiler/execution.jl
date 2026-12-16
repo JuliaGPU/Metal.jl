@@ -661,67 +661,72 @@ end
         dev = device()
         config = compiler_config(dev; name, kwargs...)::MetalCompilerConfig
         job = CompilerJob(mi, config)
+        # (in the compiler's world, so that packages loaded later don't invalidate this)
+        GPUCompiler.invoke_compiler(link_job, job, dev, indirect)::LinkedKernel
+    end
+end
 
-        res = compile_or_lookup(job)::MetalResults
+# compile `job`, or look it up, and link it for `dev`
+function link_job(job::MetalCompilerJob, dev::MTLDevice, indirect::Bool)
+    res = compile_or_lookup(job)::MetalResults
 
-        # Resolve the MTLComputePipelineState for the active device. Linear scan
-        # over the session-local cache; almost always n=1, one `===` compare.
-        pipelines = indirect ? res.indirect_pipelines : res.pipelines
-        pipeline = Ref{MTLComputePipelineState}()
-        @inbounds for (cached_dev, cached_pipeline) in pipelines
+    # Resolve the MTLComputePipelineState for the active device. Linear scan
+    # over the session-local cache; almost always n=1, one `===` compare.
+    pipelines = indirect ? res.indirect_pipelines : res.pipelines
+    pipeline = Ref{MTLComputePipelineState}()
+    @inbounds for (cached_dev, cached_pipeline) in pipelines
+        if cached_dev === dev
+            pipeline[] = cached_pipeline
+            break
+        end
+    end
+    # name the pipeline after the kernel's signature only when labelling resources:
+    # computing it compiles a lot of printing code on first use
+    label = label_resources() ? kernel_label(job) : res.entry::String
+    if !isassigned(pipeline)
+        check_loadable(job.config.target)
+        pipeline[] = link_pipeline(dev, res.air::Vector{UInt8},
+                                 res.metallib::Vector{UInt8},
+                                 res.entry::String, job.config.target.minthreads,
+                                 label; indirect)
+        # Don't cache session-local pipeline handles while precompiling: the
+        # results struct is serialized into the package image along with its
+        # CodeInstance, and ObjectiveC handles would come back dangling.
+        if ccall(:jl_generating_output, Cint, ()) != 1
+            push!(pipelines, (dev, pipeline[]))
+        end
+    end
+
+    # Same for the relocation words, which only a kernel referencing a host object needs.
+    relocations = res.relocations
+    reloc_table = nothing
+    if relocations !== nothing
+        @inbounds for (cached_dev, cached_buf) in res.reloc_tables
             if cached_dev === dev
-                pipeline[] = cached_pipeline
+                reloc_table = cached_buf
                 break
             end
         end
-        # name the pipeline after the kernel's signature only when labelling resources:
-        # computing it compiles a lot of printing code on first use
-        label = label_resources() ? kernel_label(mi) : res.entry::String
-        if !isassigned(pipeline)
-            check_loadable(config.target)
-            pipeline[] = link_pipeline(dev, res.air::Vector{UInt8},
-                                     res.metallib::Vector{UInt8},
-                                     res.entry::String, job.config.target.minthreads,
-                                     label; indirect)
-            # Don't cache session-local pipeline handles while precompiling: the
-            # results struct is serialized into the package image along with its
-            # CodeInstance, and ObjectiveC handles would come back dangling.
+        if reloc_table === nothing
+            reloc_table = reloc_table_buffer(dev, relocations, label)
             if ccall(:jl_generating_output, Cint, ()) != 1
-                push!(pipelines, (dev, pipeline[]))
+                push!(res.reloc_tables, (dev, reloc_table))
             end
         end
-
-        # Same for the relocation words, which only a kernel referencing a host object needs.
-        relocations = res.relocations
-        reloc_table = nothing
-        if relocations !== nothing
-            @inbounds for (cached_dev, cached_buf) in res.reloc_tables
-                if cached_dev === dev
-                    reloc_table = cached_buf
-                    break
-                end
-            end
-            if reloc_table === nothing
-                reloc_table = reloc_table_buffer(dev, relocations, label)
-                if ccall(:jl_generating_output, Cint, ()) != 1
-                    push!(res.reloc_tables, (dev, reloc_table))
-                end
-            end
-        end
-
-        # normalized by `compiler_config`; asserted to keep `link_kernel` inferable
-        minthreads = job.config.target.minthreads::Union{Nothing,NTuple{3,Int}}
-        reqthreads = minthreads === nothing ? MTLSize(0, 0, 0) : MTLSize(minthreads)
-
-        LinkedKernel(pipeline[], res.loggingEnabled::Bool, res.device_rng::Bool, dev,
-         Int(pipeline[].maxTotalThreadsPerThreadgroup),
-         reqthreads,
-         Int(pipeline[].staticThreadgroupMemoryLength),
-         Int(pipeline[].threadExecutionWidth),
-         can_use_residency_sets(dev),
-         reloc_table,
-         exception_table_id(res.exception_sites))
     end
+
+    # normalized by `compiler_config`; asserted to keep `link_job` inferable
+    minthreads = job.config.target.minthreads::Union{Nothing,NTuple{3,Int}}
+    reqthreads = minthreads === nothing ? MTLSize(0, 0, 0) : MTLSize(minthreads)
+
+    LinkedKernel(pipeline[], res.loggingEnabled::Bool, res.device_rng::Bool, dev,
+     Int(pipeline[].maxTotalThreadsPerThreadgroup),
+     reqthreads,
+     Int(pipeline[].staticThreadgroupMemoryLength),
+     Int(pipeline[].threadExecutionWidth),
+     can_use_residency_sets(dev),
+     reloc_table,
+     exception_table_id(res.exception_sites))
 end
 
 # Look up cached compile artifacts for `job`, compiling on miss. Storage is managed
@@ -739,7 +744,7 @@ end
     GPUCompiler.run_compile_hook(job)
     res = GPUCompiler.cached_results(MetalResults, job)
     if res === nothing || res.metallib === nothing
-        artifacts = @signpost_interval log=log_compiler() start=kernel_label(job.source) stop="" "Compile" begin
+        artifacts = @signpost_interval log=log_compiler() start=kernel_label(job) stop="" "Compile" begin
             compile_to_metallib(job)
         end
         res = @something res GPUCompiler.cached_results(MetalResults, job)

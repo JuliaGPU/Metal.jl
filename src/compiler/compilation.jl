@@ -1138,7 +1138,7 @@ function check_backend(@nospecialize(job::CompilerJob), art, targets::Vector{Bac
             emit_metallib(CompilerJob(job.source, config, job.world))
         catch err
             error("""Compiling the kernel for the back-end check of $(join(ts, ", ")) (Apple$(target.apple_family), macOS $(target.macos), AIR $(target.air), Metal $(target.metal)) failed:
-                     $(sprint(showerror, err))""")
+                     $(Base.invokelatest(sprint, showerror, err))""")
         end
         (; config, ts, art=kernel)
     end
@@ -1262,7 +1262,9 @@ function dump_artifacts(artifacts::Pair{String}...)
             run(`buildkite-agent artifact upload $path`)
         end
     elseif on_github
-        println("::notice title=Metal compilation dump::wrote $(join(basename.(paths), ", ")) to $dir")
+        # (in the latest world, as this runs in the compiler's, and `stdout` may be redirected
+        #  to an IO defined later)
+        Base.invokelatest(println, "::notice title=Metal compilation dump::wrote $(join(basename.(paths), ", ")) to $dir")
     end
 
     return paths
@@ -1526,6 +1528,11 @@ function kernel_label(mi::Core.MethodInstance)
     end
     return label
 end
+
+# (printed in the job's world, where the names of its types are bound, as Metal.jl
+#  compiles and links the job in the compiler's)
+kernel_label(@nospecialize(job::CompilerJob)) =
+    Base.invoke_in_world(job.world, kernel_label, job.source)::String
 
 ## embedded sources
 
