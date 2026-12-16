@@ -58,6 +58,63 @@ end
     @test Array(dx) ≈ ones(Float32, 3)
 end
 
+@testset "copies" begin
+    cp!(y, x) = (copyto!(y, x); nothing)
+
+    # between `MtlArray`s
+    x = MtlArray(Float32[1, 2, 3, 4])
+    y, dy = Metal.zeros(Float32, 4), Metal.ones(Float32, 4)
+    dx = Metal.zeros(Float32, 4)
+    autodiff(Reverse, cp!, Const, Duplicated(y, dy), Duplicated(x, dx))
+    @test Array(y) == Array(x)
+    @test Array(dx) == ones(Float32, 4)
+    @test Array(dy) == zeros(Float32, 4)
+
+    y = Metal.zeros(Float32, 4)
+    dx = MtlArray(Float32[1, 2, 3, 4])
+    autodiff(Forward, cp!, Const, Duplicated(y, dy), Duplicated(x, dx))
+    @test Array(y) == Array(x)
+    @test Array(dy) == Float32[1, 2, 3, 4]
+    autodiff(Forward, cp!, Const, Duplicated(y, dy), Const(x))
+    @test Array(dy) == zeros(Float32, 4)
+
+    # between an `MtlArray` and an `Array`
+    h, dh = Float32[1, 2, 3, 4], zeros(Float32, 4)
+    dy = Metal.ones(Float32, 4)
+    autodiff(Reverse, cp!, Const, Duplicated(y, dy), Duplicated(h, dh))
+    @test dh == ones(Float32, 4)
+    @test Array(dy) == zeros(Float32, 4)
+
+    dx = Metal.zeros(Float32, 4)
+    autodiff(Reverse, x -> sum(Array(x)), Active, Duplicated(x, dx))
+    @test Array(dx) == ones(Float32, 4)
+
+    # with runtime activity, a shadow that is its primal isn't written to
+    y = zeros(Float32, 4)
+    autodiff(set_runtime_activity(Reverse), cp!, Const, Duplicated(y, y), Const(x))
+    @test y == Array(x)
+    y, dy = Metal.zeros(Float32, 4), Metal.ones(Float32, 4)
+    autodiff(set_runtime_activity(Forward), cp!, Const, Duplicated(y, dy), Duplicated(x, x))
+    @test Array(dy) == zeros(Float32, 4)
+
+    # a constant destination has no shadow to return
+    y = zeros(Float32, 4)
+    @test_throws ArgumentError autodiff(ForwardWithPrimal, (y, x) -> sum(copyto!(y, x)),
+                                        Duplicated, Const(y), Duplicated(x, dx))
+    @test autodiff(set_runtime_activity(ForwardWithPrimal), (y, x) -> sum(copyto!(y, x)),
+                   Duplicated, Const(y), Duplicated(x, dx)) == (0, 10)
+
+    # with offsets, within one array: the cotangents of the overwritten elements move to
+    # the elements they were copied from
+    shift!(x) = (copyto!(x, 2, x, 1, 3); nothing)
+    # (only a small copy between shared arrays, done on the CPU, supports overlapping ranges)
+    x = MtlArray{Float32,1,Metal.SharedStorage}(Float32[1, 2, 3, 4])
+    dx = MtlArray{Float32,1,Metal.SharedStorage}(Float32[1, 10, 100, 1000])
+    autodiff(Reverse, shift!, Const, Duplicated(x, dx))
+    @test Array(x) == Float32[1, 1, 2, 3]
+    @test Array(dx) == Float32[11, 100, 1000, 0]
+end
+
 @testset "matmul" begin
     a = rand(Float32, 3, 4)
     b = rand(Float32, 4, 2)
