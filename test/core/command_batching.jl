@@ -111,6 +111,65 @@ end
     @test_throws ArgumentError bq.inflight = 0
 end
 
+@testset "retiring completed command buffers" begin
+    bq = BatchedCommandQueue(MTL.MTLCommandQueue(device()))
+    function drained_bytes(bq, n)
+        for _ in 1:n
+            cb = MTL.MTLCommandBuffer(bq.queue)
+            MTL.commit!(cb)
+            MTL.wait_completed(cb)
+            Metal.defer_cleanup!(bq, cb, Any[])
+        end
+        @test Metal.pending_cleanup_count(bq) == n
+        bytes = @allocated Metal.drain_cleanups!(bq)
+        @test Metal.pending_cleanup_count(bq) == 0
+        return bytes
+    end
+    drained_bytes(bq, 16)
+    # on Julia 1.10, checking whether a command buffer completed boxes its status (the
+    # token is stored with an abstract type), costing 16 bytes per buffer
+    if VERSION >= v"1.11"
+        @test drained_bytes(bq, 16) == drained_bytes(bq, 1)
+    end
+end
+
+@testset "a retired batch's roots are reused by the next batch" begin
+    function roots_increment_kernel(A)
+        A[1] = A[1] + Int32(1)
+        return
+    end
+    # without batching, a launch records no roots in the queue
+    if Metal.command_batching() && !Metal.profiling_command_buffers()
+        A = MtlArray(Int32[0])
+        bq = BatchedCommandQueue(MTL.MTLCommandQueue(device()); autoflush=false)
+        @metal threads=1 queue=bq roots_increment_kernel(A)
+        roots = bq.roots
+        @test !isempty(roots)
+        synchronize(bq)
+        @test Metal.pending_cleanup_count(bq) == 0
+        @metal threads=1 queue=bq roots_increment_kernel(A)
+        Metal.commit_batch!(bq)
+        @test bq.roots === roots
+        @test isempty(roots)
+        synchronize(bq)
+        @test Array(A) == Int32[2]
+    end
+end
+
+@testset "closing a command encoder" begin
+    function closed_bytes(queue)
+        cmdbuf = MTL.MTLCommandBuffer(queue)
+        enc = MTL.MTLComputeCommandEncoder(cmdbuf)
+        bytes = @allocated close(enc)
+        MTL.commit!(cmdbuf)
+        MTL.wait_completed(cmdbuf)
+        return bytes
+    end
+    queue = MTL.MTLCommandQueue(device())
+    closed_bytes(queue)
+    @test closed_bytes(queue) == 0
+end
+
 @testset "committing an enqueued command buffer at the in-flight limit" begin
     function enqueued_increment_kernel(A)
         A[1] = A[1] + Int32(1)

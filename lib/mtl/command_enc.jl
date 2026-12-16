@@ -4,6 +4,12 @@ export endEncoding!
 
 endEncoding!(ce::MTLCommandEncoderLike) =
     @objc [ce::id{MTLCommandEncoder} endEncoding]::Nothing
+
+# encoders are released for every batch, and ObjectiveC's generic `unsafe_release`, which
+# isn't specialized, boxes the pointer it reads from the wrapper
+ObjectiveC.Foundation.unsafe_release(ce::T) where {T<:MTLCommandEncoderLike} =
+    @objc [ce::id{MTLCommandEncoder} release]::Nothing
+
 function Base.close(ce::MTLCommandEncoderLike)
     try
         endEncoding!(ce)
