@@ -594,8 +594,23 @@ function allocate_tensor_descriptors!(mod::LLVM.Module)
             return f
         end
 
+        # only the `init` and `slice` calls write a descriptor. Julia may initialize the
+        # placeholder it allocated (1.11 stores a zero byte), which crashes Apple's back end
+        # when compiling some matmuls, so remove those stores.
+        function erase_stores!(ptr::LLVM.Value)
+            for use in collect(LLVM.uses(ptr))
+                inst = LLVM.user(use)
+                if inst isa LLVM.StoreInst && inst.operands[2] == ptr
+                    erase!(inst)
+                elseif inst isa LLVM.BitCastInst
+                    erase_stores!(inst)
+                end
+            end
+        end
+
         sizes = Dict{Tuple{LLVM.Function,Int},LLVM.Value}()
         for old in allocas
+            erase_stores!(old)
             fun, rank = old.parent.parent, storage[old]
             @dispose builder=IRBuilder() begin
                 sz = get!(sizes, (fun, rank)) do
