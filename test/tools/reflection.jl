@@ -66,3 +66,66 @@ dummy() = return
     @test Metal.return_type(getindex, Tuple{MtlDeviceArray{Float32,1,1},Int32}) === Float32
     @test Metal.return_type(getindex, Tuple{Base.RefValue{Integer}}) === Integer
 end
+
+using LLVM: LLVM
+
+# Metal.jl's compiler runs in the world it was initialized in, for launches and reflection
+# alike, so methods added to it later (e.g. by packages loaded after Metal.jl) are ignored
+const late_calls = Ref(0)
+function Metal.GPUCompiler.finish_ir!(@nospecialize(job::Metal.MetalCompilerJob),
+                                      mod::LLVM.Module, entry::LLVM.Function)
+    late_calls[] += 1
+    invoke(Metal.GPUCompiler.finish_ir!, Tuple{Metal.AnyMetalJob, LLVM.Module, LLVM.Function},
+           job, mod, entry)
+end
+function Metal.GPUCompiler.get_interpreter(@nospecialize(job::Metal.MetalCompilerJob))
+    late_calls[] += 1
+    @invoke Metal.GPUCompiler.get_interpreter(job::Metal.GPUCompiler.CompilerJob)
+end
+# (called by Metal.jl's lowering to AIR)
+function Metal.GPUCompiler.uses_exception_sites(@nospecialize(job::Metal.MetalCompilerJob))
+    late_calls[] += 1
+    @invoke Metal.GPUCompiler.uses_exception_sites(job::Metal.AnyMetalJob)
+end
+
+# an IO type the compiler's world doesn't know
+struct LateIO <: IO
+    buf::IOBuffer
+end
+Base.unsafe_write(io::LateIO, p::Ptr{UInt8}, n::UInt) = unsafe_write(io.buf, p, n)
+Base.write(io::LateIO, x::UInt8) = write(io.buf, x)
+
+late_kernel(x) = (unsafe_store!(x, 1f0); return)
+
+@testset "compiler world" begin
+    tt = Tuple{Core.LLVMPtr{Float32,1}}
+    x = reinterpret(Core.LLVMPtr{Float32,1}, C_NULL)
+    calls(f) = (late_calls[] = 0; f(); late_calls[])
+
+    n = Metal.compilations[]
+    @test calls(() -> @metal launch=false late_kernel(x)) == 0
+    @test Metal.compilations[] == n + 1
+    job = Metal.GPUCompiler.CompilerJob(Metal.methodinstance(typeof(late_kernel), tt),
+                                        Metal.compiler_config(device()))
+    @test calls(() -> Metal.compile_to_metallib(job)) == 0
+
+    @test calls(() -> Metal.code_typed(late_kernel, tt)) == 0
+    @test calls(() -> Metal.code_warntype(devnull, late_kernel, tt)) == 0
+    @test calls(() -> Metal.code_llvm(devnull, late_kernel, tt; kernel=true)) == 0
+    @test calls(() -> Metal.code_air(devnull, late_kernel, tt; kernel=true)) == 0
+    @test calls(() -> @test Metal.return_type(late_kernel, tt) === Nothing) == 0
+    @test calls(() -> @device_code_typed @metal launch=false late_kernel(x)) == 0
+    @test calls(() -> @device_code_warntype io=devnull @metal launch=false late_kernel(x)) == 0
+    @test calls(() -> @device_code_llvm io=devnull @metal launch=false late_kernel(x)) == 0
+    @test calls(() -> @device_code_air io=devnull @metal launch=false late_kernel(x)) == 0
+
+    # printing happens in the caller's world
+    for code in (Metal.code_warntype, Metal.code_llvm, Metal.code_air)
+        io = LateIO(IOBuffer())
+        code(io, late_kernel, tt)
+        @test !isempty(take!(io.buf))
+    end
+    io = LateIO(IOBuffer())
+    @device_code_air io=io @metal launch=false late_kernel(x)
+    @test occursin("define ", String(take!(io.buf)))
+end

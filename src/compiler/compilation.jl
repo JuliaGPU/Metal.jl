@@ -1281,8 +1281,9 @@ and return an object whose `metallib` field holds the bytes of the resulting Met
 Its other fields are internal.
 
 Metal.jl compiles its own jobs in the world it was initialized in, so that methods defined
-later don't invalidate its compiler. Other jobs are compiled in the current world, so that
-the methods of GPUCompiler's interface a package defines for them apply.
+later don't invalidate its compiler. Other jobs are compiled in the world of the caller (or
+the one `GPUCompiler.compiler_world` returns for them), so that the methods of GPUCompiler's
+interface a package defines for them apply.
 """
 function compile_to_metallib(@nospecialize(job::AnyMetalJob))
     job.config.kernel ||
@@ -1311,17 +1312,16 @@ function compile_to_metallib(@nospecialize(job::AnyMetalJob))
               art.exception_sites, relocations = isempty(art.relocations) ? nothing : art.relocations)
 end
 
-# the world to run the compiler in (see `compile_to_metallib`)
-compiler_world(::MetalCompilerJob) = initialization_world[]
-compiler_world(@nospecialize(job::AnyMetalJob)) = Base.get_world_counter()
+# (only for Metal.jl's own jobs: see `compile_to_metallib`)
+GPUCompiler.compiler_world(::MetalCompilerJob) = initialization_world
 
 # lower the IR that GPUCompiler generated for `job` to AIR, and describe its kernel.
 # the IR is only valid while GPUCompiler's `compile` callback runs, so this returns plain data.
-function lower_to_air(@nospecialize(job::AnyMetalJob), world::UInt, mod::LLVM.Module,
+function lower_to_air(@nospecialize(job::AnyMetalJob), mod::LLVM.Module,
                       @nospecialize(meta::NamedTuple))
     kernel_fn = meta.entry::LLVM.Function
     relocs = meta.relocations::GPUCompiler.Relocations
-    sites = if Base.invoke_in_world(world, GPUCompiler.uses_exception_sites, job)::Bool
+    sites = if GPUCompiler.uses_exception_sites(job)::Bool
         meta.exception_sites::Vector{GPUCompiler.ExceptionSite}
     else
         GPUCompiler.ExceptionSite[]
@@ -1346,8 +1346,7 @@ function lower_to_air(@nospecialize(job::AnyMetalJob), world::UInt, mod::LLVM.Mo
         # The 3-arg form would hand the lowering an empty table and strand the slots.
         local air
         air, _ = try
-            Base.invoke_in_world(world, GPUCompiler.emit_asm, job, mod, relocs,
-                                 LLVM.CodeGenFileType.Object)::Tuple{Vector{UInt8},Any}
+            GPUCompiler.emit_asm(job, mod, relocs, LLVM.CodeGenFileType.Object)::Tuple{Vector{UInt8},Any}
         catch err
             # `emit_asm` has already lowered the module in-place, so stringifying it
             # here shows exactly what the downgrader was fed
@@ -1373,17 +1372,18 @@ end
 
 # the artifacts of compiling `job`, including its LLVM IR
 function emit_metallib(@nospecialize(job::AnyMetalJob))
-    # (once, so that methods defined concurrently don't apply to only part of the compilation)
-    world = compiler_world(job)
-    lower(mod, meta) = lower_to_air(job, world, mod, meta)
     # (the AIR downgrade happens within the callback, so its interval nests in this one)
     ir, air, fun, entry, loggingEnabled, device_rng, relocations, exception_sites =
         @signpost_interval log=log_compiler() start="" stop="" "Generate LLVM IR" begin
-            # (asserting the result types, which `invoke_in_world` hides, keeps the uses of
+            # (the callback runs in the compiler's world too, as `compile` is called in it.
+            #  asserting the result types, which `invoke_compiler` hides, keeps the uses of
             #  the results statically dispatched, so that they're precompiled)
-            Base.invoke_in_world(world, GPUCompiler.compile, lower, :llvm, job)::Tuple{
-                String, Vector{UInt8}, MetalLibFunction, String, Bool, Bool,
-                GPUCompiler.Relocations, Vector{GPUCompiler.ExceptionSite}}
+            GPUCompiler.invoke_compiler(job) do job
+                GPUCompiler.compile(:llvm, job) do mod, meta
+                    lower_to_air(job, mod, meta)
+                end
+            end::Tuple{String, Vector{UInt8}, MetalLibFunction, String, Bool, Bool,
+                       GPUCompiler.Relocations, Vector{GPUCompiler.ExceptionSite}}
         end
 
     @signpost_interval log=log_compiler() start="" stop="" "Create Metal library" begin

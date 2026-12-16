@@ -1,22 +1,10 @@
 @public functional
 
-# World age captured at __init__ time. Used to invoke the GPU-compiler stack
-# in a frozen world to avoid latency from invalidations.
 const initialized = Ref{Bool}(false)
-const initialization_world = Ref{UInt}(typemax(UInt))
 
-"""
-    invoke_frozen(f, args...; kwargs...)
-
-Invoke `f(args...; kwargs...)` in the world age captured at `__init__` time.
-"""
-@inline function invoke_frozen(f, args...; kwargs...)
-    if isempty(kwargs)
-        return Base.invoke_in_world(initialization_world[], f, args...)
-    end
-    kwargs = merge(NamedTuple(), kwargs)
-    return Base.invoke_in_world(initialization_world[], Core.kwcall, kwargs, f, args...)
-end
+# the world at the end of `__init__`, which Metal.jl's compiler runs in (see
+# `GPUCompiler.compiler_world`), so that methods defined later don't invalidate it
+const initialization_world = GPUCompiler.FrozenWorld()
 
 function check_functional()
     initialized[] || return false
@@ -108,7 +96,7 @@ function __init__()
 
     atexit(abandon_open_batches)
 
-    initialization_world[] = Base.get_world_counter()
+    GPUCompiler.freeze!(initialization_world)
 end
 
 # an open batch holds a live command encoder; releasing it from a finalizer

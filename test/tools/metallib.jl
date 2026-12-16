@@ -1389,6 +1389,8 @@ end
     finished = custom_finished[]
     art = Metal.compile_to_metallib(custom_job(custom_barrier, CustomParams()))
     @test custom_finished[] == finished + 1
+    Metal.GPUCompiler.code_llvm(devnull, custom_job(custom_barrier, CustomParams()))
+    @test custom_finished[] == finished + 2
     @test only(read(IOBuffer(art.metallib), MetalLib).functions).type ==
           Metal.METALLIB_COMPUTE_FUNCTION
     @test_throws ArgumentError Metal.compile_to_metallib(

@@ -10,6 +10,18 @@ Most of the tooling lives in the `bin/` directory of the repository. The scripts
 inside the package's own environment, so the first invocation will instantiate and
 precompile before doing anything.
 
+## Changing the compiler with Revise
+
+Metal.jl compiles kernels, and shows their code with `@device_code_*` and the `code_*`
+functions, in the world it was initialized in: methods added afterwards to Metal.jl's or
+GPUCompiler.jl's compiler are not used, so that packages loaded later can't invalidate
+it. That includes changes made with Revise.jl. To develop the compiler, call
+`GPUCompiler.unfreeze_compiler!()`, which makes the compiler run in the world of its
+caller for the rest of the session, so that a change applies to the compilations started
+after it (e.g., from the REPL, but not from a task that was already running). Kernels that
+were already compiled are cached, so check a change with a kernel that wasn't compiled
+yet, or in a new session.
+
 ## Reverse-engineering bare MSL and Apple IR
 
 Some Metal functions map directly onto AIR intrinsics, in which case wrapping them is little
