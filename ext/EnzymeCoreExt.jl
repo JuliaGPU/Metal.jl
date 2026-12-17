@@ -92,6 +92,93 @@ function EnzymeRules.reverse(config, ofn::Const{Type{AT}}, ::Type{RT}, tape,
 end
 
 
+## copies
+
+# Copies between `MtlArray`s, and between an `MtlArray` and an `Array`, query the device of
+# the arrays and may encode a blit command, both through Objective-C calls that Enzyme can't
+# differentiate. The tangent of the
+# copied range is copied along with it; in reverse, the cotangent of the destination range
+# moves to the source range. Only floating-point elements, and complex elements with
+# floating-point components, are supported.
+
+const CopyEltype = Union{AbstractFloat,Complex{<:AbstractFloat}}
+
+# the shadow of lane `i`, or `nothing` if it carries no derivative: a `Const`, or with
+# runtime activity, a shadow that is the primal itself (and mustn't be written to)
+@inline function copy_shadow(x::Annotation, config, i)
+    x isa Const && return nothing
+    dval = EnzymeRules.width(config) == 1 ? x.dval : x.dval[i]
+    EnzymeRules.runtime_activity(config) && dval === x.val && return nothing
+    return dval
+end
+
+# the shadow returned for the destination. With runtime activity, a constant one is its own
+# shadow; without, there is no shadow that wouldn't let a derivative be written to the primal.
+@inline function returned_shadow(dest::Annotation, config, i)
+    if dest isa Const
+        EnzymeRules.runtime_activity(config) && return dest.val
+        throw(ArgumentError("The result of `copyto!` to a constant destination is used as " *
+                            "differentiable; make the destination `Duplicated`, or enable " *
+                            "runtime activity"))
+    end
+    return EnzymeRules.width(config) == 1 ? dest.dval : dest.dval[i]
+end
+
+for (Dest, Src) in ((MtlArray, MtlArray), (MtlArray, Array), (Array, MtlArray))
+    @eval begin
+        function EnzymeRules.forward(config, func::Const{typeof(copyto!)}, ::Type{RT},
+                                     dest::Annotation{<:$Dest{T}}, doffs::Annotation{<:Integer},
+                                     src::Annotation{<:$Src{T}}, soffs::Annotation{<:Integer},
+                                     n::Annotation{<:Integer}) where {RT,T<:CopyEltype}
+            func.val(dest.val, doffs.val, src.val, soffs.val, n.val)
+            for i in 1:(iszero(n.val) ? 0 : EnzymeRules.width(config))
+                ddest = copy_shadow(dest, config, i)
+                ddest === nothing && continue
+                dsrc = copy_shadow(src, config, i)
+                if dsrc === nothing
+                    fill!(view(vec(ddest), doffs.val:doffs.val+n.val-1), zero(T))
+                else
+                    func.val(ddest, doffs.val, dsrc, soffs.val, n.val)
+                end
+            end
+            forward_return(config, () -> dest.val, i -> returned_shadow(dest, config, i))
+        end
+
+        function EnzymeRules.augmented_primal(config, func::Const{typeof(copyto!)},
+                                              ::Type{RT}, dest::Annotation{<:$Dest{T}},
+                                              doffs::Annotation{<:Integer},
+                                              src::Annotation{<:$Src{T}},
+                                              soffs::Annotation{<:Integer},
+                                              n::Annotation{<:Integer}) where {RT,T<:CopyEltype}
+            func.val(dest.val, doffs.val, src.val, soffs.val, n.val)
+            augmented_return(config, RT, () -> dest.val, i -> returned_shadow(dest, config, i))
+        end
+
+        function EnzymeRules.reverse(config, func::Const{typeof(copyto!)}, ::Type{RT}, tape,
+                                     dest::Annotation{<:$Dest{T}}, doffs::Annotation{<:Integer},
+                                     src::Annotation{<:$Src{T}}, soffs::Annotation{<:Integer},
+                                     n::Annotation{<:Integer}) where {RT,T<:CopyEltype}
+            for i in 1:(iszero(n.val) ? 0 : EnzymeRules.width(config))
+                ddest = copy_shadow(dest, config, i)
+                ddest === nothing && continue
+                # take the cotangent out of the destination before adding it to the
+                # source, which may overlap the destination
+                dsrc = copy_shadow(src, config, i)
+                if dsrc !== nothing
+                    tmp = similar(dsrc, n.val)
+                    func.val(tmp, 1, ddest, doffs.val, n.val)
+                end
+                fill!(view(vec(ddest), doffs.val:doffs.val+n.val-1), zero(T))
+                if dsrc !== nothing
+                    view(vec(dsrc), soffs.val:soffs.val+n.val-1) .+= tmp
+                end
+            end
+            return (nothing, nothing, nothing, nothing, nothing)
+        end
+    end
+end
+
+
 ## kernel launches
 
 # A kernel launch is differentiated by launching a meta-kernel instead, which differentiates

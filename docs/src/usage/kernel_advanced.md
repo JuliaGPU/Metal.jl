@@ -340,4 +340,6 @@ There are limitations:
   operations that can throw an exception outside of bounds checks (e.g., integer division,
   as used by `CartesianIndices`), fail to compile.
 - Broadcasting is not supported yet.
-- Copies between `MtlArray`s and CPU arrays can't be differentiated.
+- Copies between `MtlArray`s, or between an `MtlArray` and an `Array`, are only
+  differentiated for floating-point elements, and complex elements with floating-point
+  components.
