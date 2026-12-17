@@ -187,9 +187,15 @@ function return_type(@nospecialize(func), @nospecialize(tt))
     source = methodinstance(typeof(func), tt)
     config = compiler_config(device())
     job = CompilerJob(source, config)
+    return GPUCompiler.invoke_compiler(infer_return_type, job, func, tt)::Type
+end
+
+# (in the compiler's world, inferring the code in the job's)
+function infer_return_type(@nospecialize(job::CompilerJob), @nospecialize(func),
+                           @nospecialize(tt))
     interp = GPUCompiler.get_interpreter(job)
     @static if VERSION >= v"1.11"
-        return Base.infer_return_type(func, tt; interp)
+        return Base.infer_return_type(func, tt; world=job.world, interp)
     else
         sig = Base.signature_type(func, tt)
         return Core.Compiler._return_type(interp, sig)
