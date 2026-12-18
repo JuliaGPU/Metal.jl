@@ -69,7 +69,7 @@ end
     return shadow
 end
 
-function EnzymeRules.forward(config, ofn::Const{Type{AT}}, ::Type{RT},
+function EnzymeRules.forward(config, ofn::Const{<:Type{AT}}, ::Type{RT},
                              uval::Annotation{UndefInitializer},
                              args...) where {AT<:MtlArray,RT}
     primargs = map(arg -> arg.val, args)
@@ -77,7 +77,7 @@ function EnzymeRules.forward(config, ofn::Const{Type{AT}}, ::Type{RT},
                    _ -> zeroed_shadow(AT, uval, primargs))
 end
 
-function EnzymeRules.augmented_primal(config, ofn::Const{Type{AT}}, ::Type{RT},
+function EnzymeRules.augmented_primal(config, ofn::Const{<:Type{AT}}, ::Type{RT},
                                       uval::Annotation{UndefInitializer},
                                       args...) where {AT<:MtlArray,RT}
     primargs = map(arg -> arg.val, args)
@@ -85,7 +85,7 @@ function EnzymeRules.augmented_primal(config, ofn::Const{Type{AT}}, ::Type{RT},
                      _ -> zeroed_shadow(AT, uval, primargs))
 end
 
-function EnzymeRules.reverse(config, ofn::Const{Type{AT}}, ::Type{RT}, tape,
+function EnzymeRules.reverse(config, ofn::Const{<:Type{AT}}, ::Type{RT}, tape,
                              uval::Annotation{UndefInitializer},
                              args::Vararg{Annotation,N}) where {AT<:MtlArray,RT,N}
     return ntuple(_ -> nothing, Val(N + 1))
