@@ -1,12 +1,14 @@
 name: Load
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches:
-      - main
-    tags: '*'
+  # TEMPORARY: doesn't run for pushes or pull requests while the tuning suites run on Buildkite
+  workflow_dispatch:
+  # pull_request:
+  #   types: [opened, synchronize, reopened, ready_for_review]
+  # push:
+  #   branches:
+  #     - main
+  #   tags: '*'
 
 permissions:
   contents: read
