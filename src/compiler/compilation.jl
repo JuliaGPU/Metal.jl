@@ -537,6 +537,18 @@ function GPUCompiler.finish_ir!(@nospecialize(job::AnyMetalJob),
     return entry
 end
 
+# erase the stores to `ptr`, also through bitcasts of it
+function erase_stores!(ptr::LLVM.Value)
+    for use in collect(LLVM.uses(ptr))
+        inst = LLVM.user(use)
+        if inst isa LLVM.StoreInst && inst.operands[2] == ptr
+            erase!(inst)
+        elseif inst isa LLVM.BitCastInst
+            erase_stores!(inst)
+        end
+    end
+end
+
 # allocate the storage of the tensor descriptors (see `TensorDescriptor`) like Apple's
 # front end: with a size computed by an argument-less function that has the
 # "deferred-static-alloca-size" attribute, which the back end evaluates. each
@@ -597,17 +609,6 @@ function allocate_tensor_descriptors!(mod::LLVM.Module)
         # only the `init` and `slice` calls write a descriptor. Julia may initialize the
         # placeholder it allocated (1.11 stores a zero byte), which crashes Apple's back end
         # when compiling some matmuls, so remove those stores.
-        function erase_stores!(ptr::LLVM.Value)
-            for use in collect(LLVM.uses(ptr))
-                inst = LLVM.user(use)
-                if inst isa LLVM.StoreInst && inst.operands[2] == ptr
-                    erase!(inst)
-                elseif inst isa LLVM.BitCastInst
-                    erase_stores!(inst)
-                end
-            end
-        end
-
         sizes = Dict{Tuple{LLVM.Function,Int},LLVM.Value}()
         for old in allocas
             erase_stores!(old)
