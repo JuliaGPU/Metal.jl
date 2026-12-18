@@ -1040,7 +1040,8 @@ function write_metallib(io::IOBuffer, lib::MetalLib)
         # section offsets are patched in when writing the sections
         section(data) = sizeof(data) > 0 ? (; offset=0, size=sizeof(data)) : nothing
         template = lib.layout === nothing ? nothing : lib.layout.header_extension
-        tags = layout_group(template, [
+        # (typed, as the splat would leave promoting the element types to run time)
+        tags = layout_group(template, Pair{String,Any}[
             embedded_source_tag => section(embedded_source),
             "HDYN" => section(dynamic_header),
             (tag => section(get(raw_sections, tag, UInt8[])) for tag in raw_section_tags)...,
