@@ -188,6 +188,27 @@ end
     end
 end
 
+@testset "shared host copies" begin
+    a = Float32[1, 2, 3, 4, 5, 6]
+    b = MtlVector{Float32,Metal.SharedStorage}(a)
+    dst = fill(-1f0, length(a))
+    # offsets into both arrays; only the requested span changes
+    v = view(b, 2:5)
+    @test copyto!(v, 2, a, 4, 2) === v
+    @test copyto!(dst, 3, v, 2, 2) === dst
+    @test dst == Float32[-1, -1, 4, 5, -1, -1]
+    @test Array(b) == Float32[1, 2, 4, 5, 5, 6]
+
+    # a download sees queued writes, and an upload doesn't overtake queued reads
+    b .+= 1f0
+    copyto!(dst, b)
+    @test dst == Float32[2, 3, 5, 6, 6, 7]
+    prev = b .+ 2f0
+    copyto!(b, a)
+    @test Array(prev) == dst .+ 2f0
+    @test Array(b) == a
+end
+
 @testset "host copies without a device" begin
     for S in (Metal.SharedStorage, Metal.PrivateStorage)
         a = rand(Float32, 16)
