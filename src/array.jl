@@ -430,6 +430,17 @@ function Base.copyto!(dest::MtlArray{T}, doffs::Integer, src::Array{T}, soffs::I
     n == 0 && return dest
     n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
     @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
+    # the storage mode of a shared array is known from its type, so copy on the CPU
+    # without looking up the device and queue. uploads that would have to wait for
+    # queued work take the generic path, which stages small ones to avoid the wait,
+    # and isbits unions also need their type tags copied.
+    if is_shared(dest) && isbitstype(T) && sizeof(T) > 0
+        ptr = pointer(dest, doffs)
+        if !cpu_write_may_wait(ptr)
+            GC.@preserve src dest unsafe_copyto!(convert(Ptr{T}, ptr), pointer(src, soffs), n)
+            return dest
+        end
+    end
     unsafe_copyto!(device(dest), dest, doffs, src, soffs, n)
     return dest
 end
@@ -443,6 +454,14 @@ function Base.copyto!(dest::Array{T}, doffs::Integer, src::MtlArray{T}, soffs::I
     n == 0 && return dest
     n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
     @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
+    # converting to a `Ptr` waits for queued work that uses the buffer
+    if is_shared(src) && isbitstype(T) && sizeof(T) > 0
+        GC.@preserve src dest begin
+            ptr = pointer(src, soffs; storage=SharedStorage)
+            unsafe_copyto!(pointer(dest, doffs), ptr, n)
+        end
+        return dest
+    end
     unsafe_copyto!(device(src), dest, doffs, src, soffs, n)
     return dest
 end
