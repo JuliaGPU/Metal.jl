@@ -175,6 +175,19 @@ end
     end
 end
 
+@testset "copy counts" begin
+    a = Float32[1, 2, 3, 4, 5, 6]
+    b = MtlVector{Float32,Metal.SharedStorage}(a)
+    dst = fill(-1f0, length(a))
+    for (to, from) in ((b, a), (dst, b), (similar(b), b))
+        @test copyto!(to, 1, from, 1, 0) === to
+        @test_throws ArgumentError copyto!(to, 4, from, 4, -1)
+        @test_throws BoundsError copyto!(to, 2, from, 1, length(from))
+        @test_throws BoundsError copyto!(to, 1, from, 2, length(from))
+        @test_throws BoundsError copyto!(to, 3, from, 3, typemax(UInt))
+    end
+end
+
 check_storagemode(arr, smode) = Metal.storagemode(arr) == smode
 
 # There is some repetition to the GPUArrays tests to test for different storagemodes
