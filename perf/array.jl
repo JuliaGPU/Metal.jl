@@ -24,6 +24,12 @@ for (S, smname) in [(Metal.PrivateStorage,"private"), (Metal.SharedStorage,"shar
             group["cpu_to_gpu"] = @benchmarkable Metal.@sync copyto!($gpu_mat, $cpu_mat)
             group["gpu_to_cpu"] = @benchmarkable Metal.@sync copyto!($cpu_mat, $gpu_mat)
             group["gpu_to_gpu"] = @benchmarkable Metal.@sync copyto!($gpu_mat2, $gpu_mat)
+            if S === Metal.SharedStorage
+                # small copies with an idle shared array stay on the CPU, where
+                # synchronizing the queue would dominate the measurement
+                group["small_upload"] = @benchmarkable copyto!($gpu_mat, 1, $cpu_mat, 1, 16)
+                group["small_download"] = @benchmarkable copyto!($cpu_mat, 1, $gpu_mat, 1, 16)
+            end
         end
 
         let group = addgroup!(group, "iteration")
