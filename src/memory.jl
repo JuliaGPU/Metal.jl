@@ -148,13 +148,16 @@ Base.Int(ptr::MtlPtr) = Int(UInt(ptr))
 #
 # unless `async` is set, the caller may reuse the host memory once this returns, so a blit
 # has to read from a copy of it, or finish before returning.
-function Base.unsafe_copyto!(dev::MTLDevice, dst::MtlPtr{T}, src::Ptr{T}, N::Integer;
-                             queue=global_queue(dev), async::Bool=false) where T
+#
+# the device and queue are only looked up when blitting, as those lookups would dominate
+# small copies to shared memory. the methods taking a device are kept for existing callers.
+function Base.unsafe_copyto!(dst::MtlPtr{T}, src::Ptr{T}, N::Integer;
+                             queue=nothing, async::Bool=false) where T
     nbytes = N * aligned_sizeof(T)
     iszero(nbytes) && return dst
     large = nbytes >= 2^25
 
-    if dst.buffer.storageMode == MTL.MTLStorageModeShared
+    if is_host_accessible(dst)
         # writing from the CPU is always valid, as converting to a `Ptr` waits for queued
         # work that uses the buffer. small uploads blit instead, to avoid that wait.
         if large || !cpu_write_may_wait(dst)
@@ -166,6 +169,8 @@ function Base.unsafe_copyto!(dev::MTLDevice, dst::MtlPtr{T}, src::Ptr{T}, N::Int
     # the staging buffer can wrap the host memory if the caller keeps it alive and
     # unmodified, or if the blit finishes before returning. otherwise it holds a copy.
     can_wrap = MTL.can_alloc_nocopy(src, nbytes)
+    dev = dst.buffer.device
+    queue === nothing && (queue = global_queue(dev))
 
     # large uploads wait for the blit, so that queued ones don't keep copies alive. with
     # nothing queued, waiting only costs the blit, which is cheaper than copying all but
@@ -179,6 +184,14 @@ function Base.unsafe_copyto!(dev::MTLDevice, dst::MtlPtr{T}, src::Ptr{T}, N::Int
     blit_copy!(bq, dst, MtlPtr{T}(tmp_buf, 0), nbytes; async=!wait_for_blit)
     free(tmp_buf)    # the batch keeps it alive until the blit has completed
     return dst
+end
+
+# whether the memory behind `ptr` has a CPU address. a `Managed` caches that address, which
+# avoids asking the buffer for its storage mode.
+@inline function is_host_accessible(ptr::MtlPtr)
+    managed = ptr.managed
+    managed === nothing && return ptr.buffer.storageMode == MTL.MTLStorageModeShared
+    return managed.host_ptr != C_NULL
 end
 
 # whether writing to `ptr` from the CPU may have to wait for queued work. this only picks
@@ -203,32 +216,39 @@ function has_queued_work(bq::BatchedCommandQueue)
 end
 
 # GPU -> CPU
-function Base.unsafe_copyto!(dev::MTLDevice, dst::Ptr{T}, src::MtlPtr{T}, N::Integer;
-                             queue=global_queue(dev), async::Bool=false) where T
+function Base.unsafe_copyto!(dst::Ptr{T}, src::MtlPtr{T}, N::Integer;
+                             queue=nothing, async::Bool=false) where T
     nbytes = N * aligned_sizeof(T)
     iszero(nbytes) && return dst
-    storage_type = src.buffer.storageMode
-    if storage_type == MTL.MTLStorageModePrivate
-        # stage through a shared buffer
-        nocopy = MTL.can_alloc_nocopy(dst, nbytes)
-        tmp_buf = if nocopy
-            alloc(dev, nbytes, dst; storage=SharedStorage, nocopy)
-        else
-            alloc(dev, nbytes; storage=SharedStorage)
-        end
-        unsafe_copyto!(dev, MtlPtr{T}(tmp_buf, 0), src, N;
-                       queue, async=(nocopy && async))
-
-        # copy from the shared buffer
-        if !nocopy
-            unsafe_copyto!(dst, convert(Ptr{T}, tmp_buf), N)
-        end
-        free(tmp_buf)
-    elseif storage_type ==  MTL.MTLStorageModeShared
+    if is_host_accessible(src)
         unsafe_copyto!(dst, convert(Ptr{T}, src), N)
+        return dst
     end
+
+    # stage through a shared buffer
+    dev = src.buffer.device
+    queue === nothing && (queue = global_queue(dev))
+    nocopy = MTL.can_alloc_nocopy(dst, nbytes)
+    tmp_buf = if nocopy
+        alloc(dev, nbytes, dst; storage=SharedStorage, nocopy)
+    else
+        alloc(dev, nbytes; storage=SharedStorage)
+    end
+    unsafe_copyto!(dev, MtlPtr{T}(tmp_buf, 0), src, N;
+                   queue, async=(nocopy && async))
+
+    # copy from the shared buffer
+    if !nocopy
+        unsafe_copyto!(dst, convert(Ptr{T}, tmp_buf), N)
+    end
+    free(tmp_buf)
     return dst
 end
+
+Base.unsafe_copyto!(dev::MTLDevice, dst::MtlPtr{T}, src::Ptr{T}, N::Integer; kwargs...) where T =
+    unsafe_copyto!(dst, src, N; kwargs...)
+Base.unsafe_copyto!(dev::MTLDevice, dst::Ptr{T}, src::MtlPtr{T}, N::Integer; kwargs...) where T =
+    unsafe_copyto!(dst, src, N; kwargs...)
 
 # GPU -> GPU
 # Split up copies > 2GiB to avoid silent failures when copying buffers > 4Gib

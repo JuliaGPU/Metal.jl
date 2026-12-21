@@ -430,7 +430,7 @@ function Base.copyto!(dest::MtlArray{T}, doffs::Integer, src::Array{T}, soffs::I
     n == 0 && return dest
     n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
     @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
-    unsafe_copyto!(device(dest), dest, doffs, src, soffs, n)
+    unsafe_copyto!(dest, doffs, src, soffs, n)
     return dest
 end
 
@@ -443,7 +443,7 @@ function Base.copyto!(dest::Array{T}, doffs::Integer, src::MtlArray{T}, soffs::I
     n == 0 && return dest
     n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
     @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
-    unsafe_copyto!(device(src), dest, doffs, src, soffs, n)
+    unsafe_copyto!(dest, doffs, src, soffs, n)
     return dest
 end
 
@@ -469,22 +469,22 @@ Base.copyto!(dest::MtlArray{T}, src::MtlArray{T}) where {T} =
     copyto!(dest, 1, src, 1, length(src))
 
 # CPU -> GPU
-function Base.unsafe_copyto!(dev::MTLDevice, dest::MtlArray{T}, doffs, src::Array{T}, soffs, n) where T
+function Base.unsafe_copyto!(dest::MtlArray{T}, doffs, src::Array{T}, soffs, n) where T
     GC.@preserve src dest begin
-        unsafe_copyto!(dev, pointer(dest, doffs), pointer(src, soffs), n)
+        unsafe_copyto!(pointer(dest, doffs), pointer(src, soffs), n)
         if Base.isbitsunion(T)
-            unsafe_copyto!(dev, typetagdata(dest, doffs), typetagdata(src, soffs), n)
+            unsafe_copyto!(typetagdata(dest, doffs), typetagdata(src, soffs), n)
         end
     end
     return dest
 end
 
 # GPU -> CPU
-function Base.unsafe_copyto!(dev::MTLDevice, dest::Array{T}, doffs, src::MtlArray{T}, soffs, n) where T
+function Base.unsafe_copyto!(dest::Array{T}, doffs, src::MtlArray{T}, soffs, n) where T
     GC.@preserve src dest begin
-        unsafe_copyto!(dev, pointer(dest, doffs), pointer(src, soffs), n)
+        unsafe_copyto!(pointer(dest, doffs), pointer(src, soffs), n)
         if Base.isbitsunion(T)
-            unsafe_copyto!(dev, typetagdata(dest, doffs), typetagdata(src, soffs), n)
+            unsafe_copyto!(typetagdata(dest, doffs), typetagdata(src, soffs), n)
         end
     end
     return dest

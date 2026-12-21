@@ -188,6 +188,19 @@ end
     end
 end
 
+@testset "host copies without a device" begin
+    for S in (Metal.SharedStorage, Metal.PrivateStorage)
+        a = rand(Float32, 16)
+        b = zeros(Float32, 16)
+        A = MtlVector{Float32,S}(undef, 16)
+        GC.@preserve a b A begin
+            @test unsafe_copyto!(pointer(A), pointer(a), 16) == pointer(A)
+            @test unsafe_copyto!(pointer(b), pointer(A), 16) == pointer(b)
+        end
+        @test a == b
+    end
+end
+
 check_storagemode(arr, smode) = Metal.storagemode(arr) == smode
 
 # There is some repetition to the GPUArrays tests to test for different storagemodes
