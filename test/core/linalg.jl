@@ -1890,7 +1890,7 @@ end
     if Metal.DefaultStorageMode == Metal.PrivateStorage
         @test_throws ErrorException dAls \ dbls
     else
-        @test dAls \ dbls ≈ Als \ bls rtol=1f-4
+        @test Array(dAls \ dbls) ≈ Als \ bls rtol=1f-4
     end
 
     Ap = T[0 2 1; 1 1 0; 2 0 1]
