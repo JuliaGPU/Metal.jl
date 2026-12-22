@@ -1207,10 +1207,12 @@ end
         kernel(a) = return
         a = MtlArray([1f0])
         b = [1f0]
-        for f in (() -> @metal(kernel(b)), () -> a .+ b)
+        bc = Broadcast.instantiate(Broadcast.broadcasted(+, a, 1f0))
+        for f in (() -> @metal(kernel(b)), () -> a .+ b, () -> b .= a .+ 1f0,
+                  () -> copyto!(b, bc), () -> copyto!(view(b, :), bc))
             err = try f(); nothing catch err; err end
             @test err isa ArgumentError
-            @test occursin("MtlArray", sprint(showerror, err))
+            @test occursin("cannot use a CPU array", sprint(showerror, err))
         end
     end
 
