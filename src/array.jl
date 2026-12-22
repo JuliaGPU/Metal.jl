@@ -28,7 +28,6 @@ end
 
 function check_eltype(T)
     Base.allocatedinline(T) || error("MtlArray only supports element types that are stored inline")
-    contains_eltype(T, Float64) && error("Metal does not support Float64 values, try using Float32 instead")
     contains_eltype(T, Int128) && error("Metal does not support Int128 values, try using Int64 instead")
     contains_eltype(T, UInt128) && error("Metal does not support UInt128 values, try using UInt64 instead")
 end
@@ -47,8 +46,8 @@ to shared, which can be changed with the `default_storage` preference.
 
 Allocate an uninitialized array, or copy `A` to a new array, converting its elements to `T`
 when given. Unlike [`mtl`](@ref), `MtlArray(A)` keeps the element type of `A`. Element types
-have to be stored inline, and cannot contain `Float64`, `Int128` or `UInt128` values, which
-Metal doesn't support.
+have to be stored inline, and cannot contain `Int128` or `UInt128` values, which Metal
+doesn't support. Arithmetic on `Float64` is emulated, and slow.
 
 ```jldoctest
 julia> a = MtlArray([1f0, 2f0, 3f0])
@@ -528,7 +527,7 @@ end
 
 ## opinionated gpu array adaptor
 
-# eagerly converts Float64 to Float32, for compatibility reasons
+# eagerly converts Float64 to Float32, to avoid emulated arithmetic
 
 struct MtlArrayAdaptor{S} end
 
@@ -566,8 +565,8 @@ Copy `A` to the GPU, with storage mode `storage` ([`Metal.SharedStorage`](@ref) 
 [`Metal.PrivateStorage`](@ref)).
 
 This is an opinionated GPU array adaptor, which may alter the element type `T` of arrays:
-* For `T<:AbstractFloat`, it makes a `MtlArray{Float32}` for performance and compatibility
-  reasons (except for `Float16`).
+* For `T<:AbstractFloat`, it makes a `MtlArray{Float32}` for performance reasons (except
+  for `Float16`).
 * For `T<:Complex{<:AbstractFloat}` it makes a `MtlArray{ComplexF32}`.
 * For composite element types (e.g. `SVector{2,Float64}`), Adapt.jl recursively converts
   `Float64` scalars to `Float32` via `adapt_structure`/`adapt_storage` dispatch.

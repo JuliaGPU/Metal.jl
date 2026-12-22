@@ -72,27 +72,35 @@ julia> mtl(1:3)
 
 ## Element types
 
+Supported element types are `Float32`, `Float16`, `BFloat16` (from
+[BFloat16s.jl](https://github.com/JuliaMath/BFloat16s.jl)), `Float64` (emulated, see below),
+signed and unsigned integers up to 64 bits, `Bool`, complex numbers of these, and `isbits`
+structs made of them. Element types must be stored inline, so `MtlArray{Any}` or arrays of
+mutable structs are not possible. 128-bit integers are rejected, also inside structs.
+
+### Float64
+
 Apple GPUs have no double-precision arithmetic: the [Metal Shading Language
 specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
-has no `double` type. `MtlArray` therefore rejects `Float64`, and 128-bit integers, also
-inside structs and complex numbers:
+has no `double` type. Metal.jl emulates `Float64` with 64-bit integer operations instead, so
+ordinary Julia code works, including math functions from Base:
 
 ```jldoctest
-julia> MtlArray([1.0, 2.0])
-ERROR: Metal does not support Float64 values, try using Float32 instead
-Stacktrace:
-[...]
+julia> a = MtlArray([1.0, 2.0]);
+
+julia> Array(a .* 0.5 .+ sqrt.(a))
+2-element Vector{Float64}:
+ 1.5
+ 2.414213562373095
 ```
 
-Supported element types are `Float32`, `Float16`, `BFloat16` (from
-[BFloat16s.jl](https://github.com/JuliaMath/BFloat16s.jl)), signed and unsigned integers up
-to 64 bits, `Bool`, complex numbers of these, and `isbits` structs made of them. Element
-types must be stored inline, so `MtlArray{Any}` or arrays of mutable structs are not
-possible.
+Arithmetic rounds to the nearest value and handles subnormals, signed zeros and infinities
+like the CPU does. `Float64` atomics are not supported.
 
-`Float64` scalars introduce unsupported double arithmetic, and out-of-place operations
-such as `a .* 2.0` also request a `Float64` result array; both fail. Write literals as `Float32` (`2f0`, not `2.0`) and convert scalars with
-`Float32(x)`.
+Emulation is much slower than `Float32` arithmetic. Use `MtlArray` to keep double precision,
+or [`mtl`](@ref) to convert `Float64` arrays to `Float32`. Even with a `Float32` array `a`,
+`a .* 2.0` uses emulated arithmetic and returns a `Float64` array. Write `a .* 2f0` to stay in
+`Float32`, and convert other scalars with `Float32(x)`.
 
 ## Array operations
 
@@ -177,8 +185,8 @@ Wrapper types such as `SubArray`, `Adjoint`, `Transpose`, `PermutedDimsArray` an
 `ReshapedArray` around an `MtlArray` work with broadcasting and can be passed to kernels.
 
 [Adapt.jl](https://github.com/JuliaGPU/Adapt.jl) converts nested structures, keeping
-wrappers and leaving non-array fields alone. `adapt(MtlArray, x)` keeps element types
-(and so fails on `Float64`); `mtl(x)` is the same with `Float64` converted to `Float32`:
+wrappers and leaving non-array fields alone. `adapt(MtlArray, x)` keeps element types;
+`mtl(x)` is the same with `Float64` converted to `Float32`:
 
 ```julia
 julia> using Adapt

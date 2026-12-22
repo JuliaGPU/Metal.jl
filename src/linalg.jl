@@ -137,7 +137,7 @@ end
 # GPUArrays' generic kernels, which need α and β converted like the native kernels do
 generic_matmul!(C, tA, tB, A, B, alpha, beta) =
     GPUArrays.generic_matmatmul!(C, wrap(A, tA), wrap(B, tB),
-                                 device_scalar(alpha), device_scalar(beta))
+                                 device_scalar(alpha, C, A, B), device_scalar(beta, C, A, B))
 
 # The algorithm `:auto` uses for a product of dense matrices, or of a matrix and a vector:
 # Metal.jl's kernels when the tensor-ops path supports the operands (on Metal 4 devices),
@@ -231,9 +231,9 @@ end
 # a product with an empty dimension is finished before any backend is chosen: MPS asserts on
 # zero-sized buffers, and the result does not depend on A or B anyway. C is either empty (M or
 # N == 0), or only β applies (K == 0).
-function empty_matmul!(C, beta)
+function empty_matmul!(C, beta, A, B)
     isempty(C) && return C
-    beta = device_scalar(beta)
+    beta = device_scalar(beta, C, A, B)
     # broadcast rather than `rmul!`, which doesn't take views of GPU arrays
     iszero(beta) ? fill!(C, zero(eltype(C))) : (C .*= beta)
 end
@@ -254,7 +254,7 @@ end
 
 function LinearAlgebra.mul!(C::MtlMatrix, tA, tB, A::MtlMatrix, B::MtlMatrix,
                                              alpha::Number, beta::Number)
-    any(iszero, checked_matmul_dims(C, tA, tB, A, B)) && return empty_matmul!(C, beta)
+    any(iszero, checked_matmul_dims(C, tA, tB, A, B)) && return empty_matmul!(C, beta, A, B)
 
     alg = selected_matmul_alg()
     relaxed = relaxed_matmul()
@@ -281,7 +281,7 @@ end
 function LinearAlgebra.mul!(C::MtlMatrixOperand, tA, tB,
                                              A::MtlMatrixOperand, B::MtlMatrixOperand,
                                              alpha::Number, beta::Number)
-    any(iszero, checked_matmul_dims(C, tA, tB, A, B)) && return empty_matmul!(C, beta)
+    any(iszero, checked_matmul_dims(C, tA, tB, A, B)) && return empty_matmul!(C, beta, A, B)
 
     alg = selected_matmul_alg()
     relaxed = relaxed_matmul()
@@ -325,7 +325,7 @@ function LinearAlgebra.mul!(C::MtlVector, tA::AbstractChar, A::MtlMatrix, B::Mtl
     end
 
     if mA == 0 || nA == 0 || mB == 0
-        return empty_matmul!(C, beta)
+        return empty_matmul!(C, beta, A, B)
     end
 
     alg = selected_matmul_alg()
@@ -396,7 +396,7 @@ function view_matvecmul!(C, tA, A, B, alpha, beta)
     nA == length(B) ||
         throw(DimensionMismatch("A has dimensions ($mA,$nA) but B is a vector of length ($(length(B)))"))
     length(C) == mA || throw(DimensionMismatch("C has length ($(length(C))), should have ($mA)"))
-    (mA == 0 || nA == 0) && return empty_matmul!(C, beta)
+    (mA == 0 || nA == 0) && return empty_matmul!(C, beta, A, B)
 
     alg = selected_matmul_alg()
     relaxed_matmul() # (only to reject invalid values on every path)

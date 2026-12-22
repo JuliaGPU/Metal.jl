@@ -268,6 +268,9 @@ end
 # no Float16 sin/cos/sincos: Base computes them in Float32. On M1, `air.{sin,cos}.f16` are
 # approximations that are off by up to thousands of ulp (JuliaGPU/Metal.jl#985).
 
+# Base's Payne-Hanek reduction uses UInt128, which Metal doesn't support.
+@device_override Base.Math.paynehanek(x::Float64) = GPUCompiler.SoftFloat.paynehanek(x)
+
 @static if tryparse(Intrinsic, "llvm.sincos") !== nothing    # LLVM 20+
     @llvmgenerated builder function llvm_sincos(::Val{fast}, x::Float32
                                                )::NTuple{2,Float32} where {fast}

@@ -52,7 +52,7 @@ CodecBzip2 = "0.8.5"
 Crayons = "4"
 EnzymeCore = "0.8.27"
 GPUArrays = "12.1"
-GPUCompiler = "2.30"
+GPUCompiler = "2.33"
 GPUToolbox = "3.7"
 KernelAbstractions = "0.10"
 KernelInterface = "0.4.7"
@@ -75,6 +75,9 @@ Statistics = "1"
 UUIDs = "1"
 UnsafeAtomics = "0.4"
 julia = "1.10"
+
+[sources]
+GPUCompiler = {url = "https://github.com/JuliaGPU/GPUCompiler.jl", rev = "tb/softfloat"}
 
 [apps.metallib]
 submodule = "MetalLibCLI"

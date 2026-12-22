@@ -66,11 +66,11 @@ end
     end
 end
 
-# Metal has no Float64, so the kernels take double-precision α and β in single precision,
-# as `mtl` converts Float64 values (and as the simd kernel computes anyway)
-device_scalar(x::Float64) = Float32(x)
-device_scalar(x::ComplexF64) = ComplexF32(x)
-device_scalar(x) = x
+# avoid emulated arithmetic when α or β is the only double-precision value
+device_scalar(x, arrays...) = x
+device_scalar(x::Float64, arrays...) = any(is_double, arrays) ? x : Float32(x)
+device_scalar(x::ComplexF64, arrays...) = any(is_double, arrays) ? x : ComplexF32(x)
+is_double(X) = eltype(X) <: Union{Float64,ComplexF64}
 
 # the length of the contraction of `op(A)·op(B)` for the operand char `tA` (see `gemm!`); the
 # Symmetric/Hermitian ones are of square matrices
@@ -1240,7 +1240,7 @@ function gemm!(C::MtlMatrixOperand, tA::Char, tB::Char,
                alpha::Number, beta::Number; kernel::Symbol = :auto, relaxed::Bool = false)
     M = size(C, 1); N = size(C, 2)
     K = contraction_length(tA, A)
-    alpha, beta = device_scalar(alpha), device_scalar(beta)
+    alpha, beta = device_scalar(alpha, C, A, B), device_scalar(beta, C, A, B)
 
     # nothing to compute
     (M == 0 || N == 0) && return C
