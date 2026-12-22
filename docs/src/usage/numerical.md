@@ -43,7 +43,8 @@ For the shapes that MPSGraph multiplies faster, Metal.jl uses MPSGraph. Of the p
 `Float32` matrices at reduced precision (see below) on M5 and later GPUs, these are the ones
 with at least 256 rows and columns. Of all other products, they are most of those with 17
 to 256 columns and at least 4× as many rows, and those of more than 64×64 elements with a
-contraction that is at least 8× as long as their larger dimension.
+contraction that is at least 8× as long as their larger dimension (on M5 and later GPUs, only
+those of more than 1024×1024 elements when both inputs take at most 2 bytes per element).
 On the Pro, Max and Ultra variants of the M1 and M2, the rule for few columns applies only
 when their number isn't a multiple of 16 and there are at most 32768 rows, whether or not
 `A` is transposed; the one for long contractions still applies.

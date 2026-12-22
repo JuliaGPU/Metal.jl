@@ -183,7 +183,11 @@ end
         @test !faster(300, 300, 2399; family)
         @test faster(65, 64, 65536; family)
         @test !faster(64, 64, 65536; family)
-        @test faster(200, 60, 30000; family, transA = true, narrow = true)
+        # (of 2-byte inputs on Apple10+, of more than 1024² elements)
+        @test faster(200, 60, 30000; family, transA = true, narrow = true) == (family < 10)
+        @test faster(1024, 1024, 8192; family, narrow = true) == (family < 10)
+        @test faster(61681, 17, 8 * 61681; family, narrow = true)
+        @test faster(1024, 1024, 8192; family)
         # relaxed products on Apple10+, with at least 256 rows and columns
         @test faster(256, 4096, 4096; family, relaxed = true) == (family >= 10)
         @test faster(4096, 512, 512; family, relaxed = true) == (family >= 10)
