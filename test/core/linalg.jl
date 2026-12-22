@@ -131,6 +131,10 @@ end
         @test pick(Metal.zeros(Float32, 65536), A, X) === fast
         @test Array(A * X) ≈ a * x
     end
+    # MPSGraph reads past the end of these contractions on M1 and M2
+    @testset "contraction of 50000, $T" for T in (Float32, ComplexF32)
+        @test all(==(50000), Array(Metal.ones(T, 50000, 256)' * Metal.ones(T, 50000, 64)))
+    end
 
     # the rule itself, for every family
     faster(M, N, K; family, tier = 'g', narrow = false, transA = false, relaxed = false) =
