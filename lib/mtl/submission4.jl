@@ -26,26 +26,31 @@ end
 
 # runs on one of Metal's threads, so only copies out of the feedback object (which is only
 # valid during the call) and publishes the result
-function _submission_feedback(sub::MTL4Submission)
-    function handler(feedback)
-        try
-            if feedback !== nothing
-                Base.@atomic sub.gpu_start = feedback.GPUStartTime
-                Base.@atomic sub.gpu_end = feedback.GPUEndTime
-                err = feedback.error
-                if err !== nothing
-                    Base.@atomic sub.error = CommandBufferErrorInfo(
-                        String(err.domain), Int(err.code), String(err.localizedDescription),
-                        sub.label, sub.queue_label)
-                end
-            end
-        finally
-            # waiters rely on this being set, also if reading the feedback failed
-            Base.@atomic :release sub.completed = true
-        end
-        return
-    end
+struct SubmissionFeedback <: Function
+    sub::MTL4Submission
 end
+function (handler::SubmissionFeedback)(feedback)
+    sub = handler.sub
+    try
+        if feedback !== nothing
+            Base.@atomic sub.gpu_start = feedback.GPUStartTime
+            Base.@atomic sub.gpu_end = feedback.GPUEndTime
+            err = feedback.error
+            if err !== nothing
+                Base.@atomic sub.error = CommandBufferErrorInfo(
+                    String(err.domain), Int(err.code), String(err.localizedDescription),
+                    sub.label, sub.queue_label)
+            end
+        end
+    finally
+        # waiters rely on this being set, also if reading the feedback failed
+        Base.@atomic :release sub.completed = true
+    end
+    return
+end
+# precompilation doesn't install the handler (see `MTL4Submission`), so the first submission
+# of a session would compile it, along with the block that wraps it
+precompile(_commit_feedback_callback, (SubmissionFeedback,))
 
 function MTL4Submission(event::MTLSharedEvent, value::Integer;
                         label::Union{Nothing,String}=nothing,
@@ -67,7 +72,7 @@ synchronization (see `take_queue_submissions`), and passed to the profiling hook
 function commit_tracked!(queue::MTL4CommandQueue, cmdbuf::MTL4CommandBuffer,
                          sub::MTL4Submission, key::id{MTLCommandQueue})
     if sub.feedback
-        commit!(queue, cmdbuf, MTL4CommitOptions(_submission_feedback(sub)))
+        commit!(queue, cmdbuf, MTL4CommitOptions(SubmissionFeedback(sub)))
     else
         commit!(queue, cmdbuf)
     end
