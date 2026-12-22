@@ -175,6 +175,53 @@ end
     end
 end
 
+@testset "copy counts" begin
+    a = Float32[1, 2, 3, 4, 5, 6]
+    b = MtlVector{Float32,Metal.SharedStorage}(a)
+    dst = fill(-1f0, length(a))
+    for (to, from) in ((b, a), (dst, b), (similar(b), b))
+        @test copyto!(to, 1, from, 1, 0) === to
+        @test_throws ArgumentError copyto!(to, 4, from, 4, -1)
+        @test_throws BoundsError copyto!(to, 2, from, 1, length(from))
+        @test_throws BoundsError copyto!(to, 1, from, 2, length(from))
+        @test_throws BoundsError copyto!(to, 3, from, 3, typemax(UInt))
+    end
+end
+
+@testset "shared host copies" begin
+    a = Float32[1, 2, 3, 4, 5, 6]
+    b = MtlVector{Float32,Metal.SharedStorage}(a)
+    dst = fill(-1f0, length(a))
+    # offsets into both arrays; only the requested span changes
+    v = view(b, 2:5)
+    @test copyto!(v, 2, a, 4, 2) === v
+    @test copyto!(dst, 3, v, 2, 2) === dst
+    @test dst == Float32[-1, -1, 4, 5, -1, -1]
+    @test Array(b) == Float32[1, 2, 4, 5, 5, 6]
+
+    # a download sees queued writes, and an upload doesn't overtake queued reads
+    b .+= 1f0
+    copyto!(dst, b)
+    @test dst == Float32[2, 3, 5, 6, 6, 7]
+    prev = b .+ 2f0
+    copyto!(b, a)
+    @test Array(prev) == dst .+ 2f0
+    @test Array(b) == a
+end
+
+@testset "host copies without a device" begin
+    for S in (Metal.SharedStorage, Metal.PrivateStorage)
+        a = rand(Float32, 16)
+        b = zeros(Float32, 16)
+        A = MtlVector{Float32,S}(undef, 16)
+        GC.@preserve a b A begin
+            @test unsafe_copyto!(pointer(A), pointer(a), 16) == pointer(A)
+            @test unsafe_copyto!(pointer(b), pointer(A), 16) == pointer(b)
+        end
+        @test a == b
+    end
+end
+
 check_storagemode(arr, smode) = Metal.storagemode(arr) == smode
 
 # There is some repetition to the GPUArrays tests to test for different storagemodes

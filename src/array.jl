@@ -415,15 +415,22 @@ Base.collect(x::MtlArray{T,N}) where {T,N} = copyto!(Array{T,N}(undef, size(x)),
 
 ## memory copying
 
+@inline function check_copy_bounds(dest, doffs, src, soffs, n)
+    # compare against the remaining lengths, as `offs + n - 1` can overflow
+    checkbounds(dest, doffs)
+    checkbounds(src, soffs)
+    n <= length(dest) - (doffs - 1) || throw(BoundsError(dest, length(dest) + 1))
+    n <= length(src) - (soffs - 1) || throw(BoundsError(src, length(src) + 1))
+    return
+end
+
 # CPU -> GPU
 function Base.copyto!(dest::MtlArray{T}, doffs::Integer, src::Array{T}, soffs::Integer,
                       n::Integer) where T
     n == 0 && return dest
-    @boundscheck checkbounds(dest, doffs)
-    @boundscheck checkbounds(dest, doffs + n - 1)
-    @boundscheck checkbounds(src, soffs)
-    @boundscheck checkbounds(src, soffs + n - 1)
-    unsafe_copyto!(device(dest), dest, doffs, src, soffs, n)
+    n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
+    @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
+    unsafe_copyto!(dest, doffs, src, soffs, n)
     return dest
 end
 
@@ -434,11 +441,9 @@ Base.copyto!(dest::MtlArray{T}, src::Array{T}) where {T} =
 function Base.copyto!(dest::Array{T}, doffs::Integer, src::MtlArray{T}, soffs::Integer,
                       n::Integer) where T
     n == 0 && return dest
-    @boundscheck checkbounds(dest, doffs)
-    @boundscheck checkbounds(dest, doffs + n - 1)
-    @boundscheck checkbounds(src, soffs)
-    @boundscheck checkbounds(src, soffs + n - 1)
-    unsafe_copyto!(device(src), dest, doffs, src, soffs, n)
+    n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
+    @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
+    unsafe_copyto!(dest, doffs, src, soffs, n)
     return dest
 end
 
@@ -449,10 +454,8 @@ Base.copyto!(dest::Array{T}, src::MtlArray{T}) where {T} =
 function Base.copyto!(dest::MtlArray{T}, doffs::Integer, src::MtlArray{T}, soffs::Integer,
                       n::Integer) where T
     n == 0 && return dest
-    @boundscheck checkbounds(dest, doffs)
-    @boundscheck checkbounds(dest, doffs + n - 1)
-    @boundscheck checkbounds(src, soffs)
-    @boundscheck checkbounds(src, soffs + n - 1)
+    n > 0 || throw(ArgumentError("Number of elements to copy must be non-negative."))
+    @boundscheck check_copy_bounds(dest, doffs, src, soffs, n)
     # TODO: which device to use here?
     if device(dest) == device(src)
         unsafe_copyto!(device(dest), dest, doffs, src, soffs, n)
@@ -466,22 +469,22 @@ Base.copyto!(dest::MtlArray{T}, src::MtlArray{T}) where {T} =
     copyto!(dest, 1, src, 1, length(src))
 
 # CPU -> GPU
-function Base.unsafe_copyto!(dev::MTLDevice, dest::MtlArray{T}, doffs, src::Array{T}, soffs, n) where T
+function Base.unsafe_copyto!(dest::MtlArray{T}, doffs, src::Array{T}, soffs, n) where T
     GC.@preserve src dest begin
-        unsafe_copyto!(dev, pointer(dest, doffs), pointer(src, soffs), n)
+        unsafe_copyto!(pointer(dest, doffs), pointer(src, soffs), n)
         if Base.isbitsunion(T)
-            unsafe_copyto!(dev, typetagdata(dest, doffs), typetagdata(src, soffs), n)
+            unsafe_copyto!(typetagdata(dest, doffs), typetagdata(src, soffs), n)
         end
     end
     return dest
 end
 
 # GPU -> CPU
-function Base.unsafe_copyto!(dev::MTLDevice, dest::Array{T}, doffs, src::MtlArray{T}, soffs, n) where T
+function Base.unsafe_copyto!(dest::Array{T}, doffs, src::MtlArray{T}, soffs, n) where T
     GC.@preserve src dest begin
-        unsafe_copyto!(dev, pointer(dest, doffs), pointer(src, soffs), n)
+        unsafe_copyto!(pointer(dest, doffs), pointer(src, soffs), n)
         if Base.isbitsunion(T)
-            unsafe_copyto!(dev, typetagdata(dest, doffs), typetagdata(src, soffs), n)
+            unsafe_copyto!(typetagdata(dest, doffs), typetagdata(src, soffs), n)
         end
     end
     return dest
