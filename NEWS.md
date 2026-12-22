@@ -20,6 +20,11 @@ Patch releases are listed as subsections of the minor release they belong to.
   sparse, where they used to return a dense array; `mtl` returns a `MtlSparseMatrixCSR` for a
   `SparseMatrixCSC`. Use `MtlArray{Float32}(A)` to get a dense array. Requires GPUArrays 13
   ([#982](https://github.com/JuliaGPU/Metal.jl/pull/982)).
+- `Float64` arrays and kernels, by emulating double precision with integers. Results match the
+  CPU for basic arithmetic, but it can be 50 to 100 times slower than `Float32`. Operations that
+  used to throw now run: `a .* 2.0` on a `Float32` array returns a `Float64` array. `mtl` still
+  converts `Float64` arrays to `Float32`. `Float64` atomics are not supported
+  ([#955](https://github.com/JuliaGPU/Metal.jl/pull/955)).
 
 ## v1.13 (December 2026)
 

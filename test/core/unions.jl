@@ -21,6 +21,7 @@ end
     @testset "$T" for (T, xs) in (
             (Union{Int, Nothing},                [1, nothing, 3]),
             (Union{Int8, Float32},               [Int8(1), 2f0, Int8(3)]),
+            (Union{Float64, Nothing},            [1.0, nothing, 3.0]),
             # elements that are smaller than their stride
             (Union{NTuple{3, Int8}, Int16},      [(Int8(1), Int8(2), Int8(3)), Int16(4)]),
             (Union{Int64, NTuple{3, Int32}},     [(Int32(1), Int32(2), Int32(3)), 4]),
@@ -328,5 +329,4 @@ end
     @test_throws ArgumentError unsafe_wrap(Array, b)
     @test_throws ArgumentError unsafe_wrap(MtlArray, pointer(b), (2,))
     @test_throws "not all types are bitstypes" reinterpret(Float64, b)
-    @test_throws "Float64" MtlArray(Union{Float64, Nothing}[1.0, nothing])
 end

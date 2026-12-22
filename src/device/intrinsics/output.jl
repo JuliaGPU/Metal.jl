@@ -154,6 +154,7 @@ const mtlprint_specifiers = Dict(
 
     # floating-point
     Float32 => "%f",
+    Float64 => "%f",
 
     # other
     Cchar => "%c",
@@ -227,8 +228,8 @@ end
 
 Print a textual representation of values `xs` from a kernel, followed by a newline for
 `@mtlprintln`. This builds on [`@mtlprintf`](@ref), choosing the format specifiers for you,
-and supports 16-, 32- and 64-bit integers, `Float32`, `Bool`, `Cchar`, pointers, and
-tuples of those. For other output, use `@mtlprintf` directly.
+and supports 16-, 32- and 64-bit integers, `Float32`, `Float64`, `Bool`, `Cchar`, pointers,
+and tuples of those. For other output, use `@mtlprintf` directly.
 
 Limited string interpolation is also possible:
 

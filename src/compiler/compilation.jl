@@ -82,6 +82,12 @@ end
 GPUCompiler.runtime_module(::AnyMetalJob) = Metal
 
 GPUCompiler.kernel_state_type(::AnyMetalJob) = KernelState
+
+GPUCompiler.device_libraries(job::AnyMetalJob) =
+    (GPUCompiler.runtime_library(GPUCompiler.runtime_module(job)),
+     GPUCompiler.SoftFloat.softfloat_library())
+GPUCompiler.legalize_device_ir!(job::AnyMetalJob, mod::LLVM.Module) =
+    GPUCompiler.SoftFloat.legalize!(job, mod)
 has_kernel_state(job::AnyMetalJob) = GPUCompiler.kernel_state_type(job) === KernelState
 
 # exceptions are reported through the kernel state (see `exception_site`)

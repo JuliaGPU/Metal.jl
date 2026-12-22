@@ -18,7 +18,8 @@ dx = mtl(sprand(1_000, 0.1))       # MtlSparseVector{Float32,Int32}
 ```
 
 Use a constructor to choose the format and types. For sparse input, types that you don't specify
-stay as they are. Metal doesn't support `Float64`, so the matrix above needs an explicit value type:
+stay as they are. Arithmetic on `Float64` is [emulated](array.md#Float64) and slow, so specify
+`Float32` for the matrix above unless you need the precision:
 
 ```julia
 MtlSparseMatrixCSR{Float32,Int32}(A)

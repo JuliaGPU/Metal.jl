@@ -75,8 +75,8 @@ kernel with a static workgroup size (here `256`).
 
 ## Limitations
 
-- `Float64` is not supported, as in all Metal kernels:
-  `KernelAbstractions.supports_float64(MetalBackend())` is `false`.
+- `Float64` arithmetic is [emulated](array.md#Float64), and much slower than `Float32`.
+  `KernelAbstractions.supports_float64(MetalBackend())` is `true`.
 - Atomic operations (`KernelAbstractions.@atomic`, from Atomix.jl) work on `Int32`, `UInt32`
   and `Float32` in device memory. `KernelAbstractions.supports_atomics` returns `true` only
   on macOS 27 and later (MSL 4.1), the first version whose atomic operations take a memory
