@@ -120,7 +120,7 @@ function KI.launch(obj::KI.Kernel{MetalBackend}, groups::Dims{3}, items::Dims{3}
     end
     gs, ts = MTLSize(groups), MTLSize(items)
     while true
-        conflict = try_launch(obj.kern, queue, gs, ts, args, submit)
+        conflict = try_launch(obj.kern, queue, gs, ts, args, submit, ())
         conflict === nothing && return
         synchronize(conflict)
     end
