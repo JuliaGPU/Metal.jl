@@ -108,7 +108,7 @@ end
     @test pick(mats(Float32, Float32, 4096, 40, 4096)...) === mpsgraph
     @test pick(mats(Float32, Float32, 4096, 64, 4096)...; tA = 'T') === fast
     @test pick(mats(Float32, Float32, 300, 300, 12000)...) === mpsgraph
-    @test pick(mats(Float32, Float32, 64, 64, 65536)...) === fast
+    @test pick(mats(Float32, Float32, 64, 64, 16384)...) === fast
     if Metal.gemm_tensor_family() >= 10
         @test pick(mats(Float32, Float32, 1024, 1024, 1024)...; relaxed = true) === mpsgraph
         @test pick(mats(Float32, Float32, 128, 4096, 4096)...; relaxed = true) === fast
@@ -130,6 +130,10 @@ end
         A, X = MtlArray(a), MtlArray(x)
         @test pick(Metal.zeros(Float32, 65536), A, X) === fast
         @test Array(A * X) ≈ a * x
+    end
+    # MPSGraph reads past the end of these contractions on M1 and M2
+    @testset "contraction of 50000, $T" for T in (Float32, ComplexF32)
+        @test all(==(50000), Array(Metal.ones(T, 50000, 256)' * Metal.ones(T, 50000, 64)))
     end
 
     # the rule itself, for every family

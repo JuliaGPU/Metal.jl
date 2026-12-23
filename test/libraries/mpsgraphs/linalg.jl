@@ -175,6 +175,21 @@ end
     end
 end
 
+# MPSGraph reads past the end of contractions of 2^15-1 or more elements on M1 and M2
+@testset "long matmul contraction" begin
+    K = 50000
+    A = Metal.ones(Float32, K, 256)
+    B = Metal.ones(Float32, K, 64)
+    C = Metal.zeros(Float32, 256, 64)
+    if MTL.supports_family(device(), MTL.MTLGPUFamilyApple9)
+        MPSGraphs.matmul!(C, A, B; tA='T')
+        @test all(==(K), Array(C))
+    else
+        @test !MPSGraphs.supports(MPSGraphs.matmul!, C, A, B; tA='T')
+        @test_throws ArgumentError MPSGraphs.matmul!(C, A, B; tA='T')
+    end
+end
+
 @testset "matmul empty and unsupported inputs" begin
     A = MtlArray(rand(Float32, 4, 3))
     B = MtlArray(rand(Float32, 3, 5))

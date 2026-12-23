@@ -27,7 +27,9 @@ A `ScopedValue` that selects the algorithm `LinearAlgebra.mul!` (and `*`) uses f
   take at most 2 bytes per element). On the Pro, Max and Ultra variants of the M1 and M2, the rule for few columns
   applies only when their number isn't a multiple of 16 and there are at most 32768 rows,
   whether or not `A` is transposed; the one for long contractions still applies.
-  Elsewhere, MPSGraph where it supports the operands, and `:native` for the rest.
+  Elsewhere, MPSGraph where it supports the operands, and `:native` for the rest. On the
+  M1 and M2, MPSGraph doesn't support contractions of 32767 or more elements into at least
+  16 rows and columns (see [`MPSGraphs.matmul!`](@ref)), so these are always `:native`.
 - `:MPSGraph`: [`MPSGraphs.matmul!`](@ref) and [`MPSGraphs.matvecmul!`](@ref).
 - `:MPS`: [`MPS.matmul!`](@ref) and [`MPS.matvecmul!`](@ref).
 - `:native`: the best of Metal.jl's own kernels for the operands, of `:tensor` and `:simd`,

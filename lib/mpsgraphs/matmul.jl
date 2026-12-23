@@ -111,6 +111,9 @@ not read when `β` is zero. `C` must not overlap `A` or `B`.
 With [`Metal.matmul_precision`](@ref) set to `:relaxed`, MPSGraph may round `Float32`
 operands to TF32 precision (macOS 26 and later).
 
+On M1 and M2 GPUs, products with a contraction of 32767 or more elements and at least 16
+rows and columns are not supported, because MPSGraph computes some of them wrongly.
+
 The multiplication executes asynchronously, ordered with the other work submitted from the
 current task. Use [`MPSGraphs.supports`](@ref) to check whether a call is supported
 without throwing.
@@ -141,6 +144,13 @@ function unsupported(::typeof(matmul!), C, A, B, alpha::Number=true, beta::Numbe
                     (batchA == 1 && batchC == batchB) || (batchB == 1 && batchC == batchA)
     k == kB && size(C, 1) == m && size(C, 2) == n && batches_match ||
         return DimensionMismatch("cannot multiply arrays of size $(size(A)) ('$tA') and $(size(B)) ('$tB') into one of size $(size(C))")
+    # On M1 and M2 GPUs, MPSGraph's matmul kernel doesn't clip the last tile of a contraction
+    # of 2^15-1 or more elements into at least 16 rows and columns, and adds what it reads
+    # past the operands to the product (pytorch/pytorch#195163, Apple FB24518264). Which of
+    # these shapes come out wrong depends on the shape and the macOS version (still some on
+    # macOS 27.3), so all of them are rejected.
+    k < 2^15 - 1 || min(m, n) < 16 || supports_family(device(C), MTL.MTLGPUFamilyApple9) ||
+        return ArgumentError("MPSGraph matmul on M1 and M2 GPUs does not support contractions of 32767 or more elements into at least 16 rows and columns, got $m×$n with a contraction of $k")
     return nothing
 end
 
