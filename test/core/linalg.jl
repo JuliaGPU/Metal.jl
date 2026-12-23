@@ -108,7 +108,7 @@ end
     @test pick(mats(Float32, Float32, 4096, 40, 4096)...) === mpsgraph
     @test pick(mats(Float32, Float32, 4096, 64, 4096)...; tA = 'T') === fast
     @test pick(mats(Float32, Float32, 300, 300, 12000)...) === mpsgraph
-    @test pick(mats(Float32, Float32, 64, 64, 65536)...) === fast
+    @test pick(mats(Float32, Float32, 64, 64, 16384)...) === fast
     if Metal.gemm_tensor_family() >= 10
         @test pick(mats(Float32, Float32, 1024, 1024, 1024)...; relaxed = true) === mpsgraph
         @test pick(mats(Float32, Float32, 128, 4096, 4096)...; relaxed = true) === fast
