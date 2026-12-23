@@ -23,7 +23,8 @@ A `ScopedValue` that selects the algorithm `LinearAlgebra.mul!` (and `*`) uses f
   [`Metal.matmul_precision`](@ref)), these are the ones with at least 256 rows and columns.
   Of all other products, they are many with 17 to 256 columns and at least 4× as many rows,
   and those of more than 64×64 elements with a contraction of at least 8× their larger
-  dimension. On the Pro, Max and Ultra variants of the M1 and M2, the rule for few columns
+  dimension (on M5 and later GPUs, only of more than 1024×1024 elements when both inputs
+  take at most 2 bytes per element). On the Pro, Max and Ultra variants of the M1 and M2, the rule for few columns
   applies only when their number isn't a multiple of 16 and there are at most 32768 rows,
   whether or not `A` is transposed; the one for long contractions still applies.
   Elsewhere, MPSGraph where it supports the operands, and `:native` for the rest.
@@ -189,10 +190,11 @@ end
 #   on the M3 and M6 neither is consistently faster.
 # - products of more than 64² elements with a contraction of at least 8× their larger
 #   dimension, which the native kernel multiplies more slowly per element: by a median of
-#   1.1-1.2× over 48 shapes per device, up to 3.5-3.7× (`Float16` 700×900×10000 on the M6,
-#   `Float32` 400×120×20000 with a transposed `A` on the M2).
-#   Smaller ones split their contraction well enough to be faster with the native kernel
-#   (1.2-1.3× for 64×64×65536 on the M1, M2 and M3).
+#   1.1-1.2× over 48 shapes per device, up to 3.7× (`Float32` 400×120×20000 with a
+#   transposed `A` on the M2). Smaller ones split their contraction well enough to be faster
+#   with the native kernel (1.2-1.3× for 64×64×65536 on the M1, M2 and M3). So are products
+#   of 2-byte inputs on the M5 and M6 with up to 1024² elements: over 52 of them in
+#   `Float16`, by 1.9× on average on an M5 and 1.1× on an M6. For larger ones, MPSGraph is 1.2× faster on the M6.
 # What the rules get wrong mostly depends erratically on the exact sizes. Some long
 # contractions of small products are up to 2× faster with the native kernel on the M1 and M2.
 # On the M6, MPSGraph is faster for relaxed products of 128 rows with a long contraction (up
@@ -222,6 +224,7 @@ function mpsgraph_matmul_faster(M::Integer, N::Integer, K::Integer; family::Inte
     else
         few_cols && !transA && !narrow && return true
     end
+    narrow && family >= 10 && M * N <= 1024 * 1024 && return false
     return K >= 8 * max(M, N) && M * N > 64 * 64
 end
 
