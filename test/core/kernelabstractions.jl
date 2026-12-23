@@ -9,6 +9,7 @@ skip_tests = Set([
     "SpecialFunctions",  # gamma and erfc not currently supported on Metal.jl
     "sparse",            # not supported yet
     "many arguments",    # Metal kernels take at most 31 buffers, one per argument
+    "Float64 atomics",   # Metal has no 64-bit compare-and-swap
 ])
 if Metal.is_virtual(Metal.device())
     # device-side printing needs GPU logging, which is unsupported on virtualized GPUs

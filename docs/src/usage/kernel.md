@@ -171,8 +171,8 @@ these restrictions:
   `InvalidIRError: ... unsupported dynamic function invocation`.
 - Kernels can't allocate garbage-collected memory, such as `Array`s, or call into the Julia
   runtime or C libraries. Use tuples or [`MtlThreadGroupArray`](@ref) for temporary storage.
-- Metal doesn't support `Float64` arithmetic (`InvalidIRError: ... unsupported use of
-  double value`). Use `Float32` literals: write `2f0 * x`, not `2.0 * x`.
+- `Float64` arithmetic is [emulated](array.md#Float64), and slow. Use `Float32` literals:
+  write `2f0 * x`, not `2.0 * x`. `Float64` atomics are not supported.
 
 [Troubleshooting](../development/troubleshooting.md) explains these errors.
 

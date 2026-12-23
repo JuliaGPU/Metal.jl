@@ -20,8 +20,9 @@ the time down into individual kernels and copies.
 
 ## Use 32-bit or narrower element types
 
-Apple GPUs have no `Float64` support, and Metal.jl rejects `Float64` arrays and kernels.
-Use `Float32`, which is also what `mtl` converts `Float64` arrays to. Where the precision
+Apple GPUs have no `Float64` support, so Metal.jl [emulates](../usage/array.md#Float64) it
+using integers, which is much slower. Use `Float32`, which is also what `mtl` converts
+`Float64` arrays to, and avoid `Float64` literals such as `2.0`. Where the precision
 suffices, `Float16` halves the memory traffic: a broadcast over 2²⁴ elements took 1.4 ms
 with `Float16` versus 2.5 ms with `Float32`. Apple GPUs also emulate 64-bit integer
 division: a kernel computing `i ÷ d` and `i % d` took 16.5 ms with `Int64` operands and

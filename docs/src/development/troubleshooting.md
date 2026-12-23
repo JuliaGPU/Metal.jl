@@ -24,18 +24,13 @@ command API) are unavailable.
 
 ## Element types
 
-**"Metal does not support Float64 values, try using Float32 instead"**: Apple GPUs have no
-double-precision arithmetic, so `MtlArray` rejects `Float64` elements, also inside structs
-and complex numbers (and likewise `Int128` and `UInt128`). Convert data with [`mtl`](@ref),
-which turns `Float64` into `Float32`, or with `MtlArray{Float32}(x)`. If the error comes from
-an operation on `Float32` arrays, a `Float64` value promoted the result: `a .* 2.0` creates a
-`Float64` array. Write `2f0` or `Float32(x)` instead.
+**"Metal does not support Int128 values, try using Int64 instead"**: Metal has no 128-bit
+integers, so `MtlArray` rejects `Int128` and `UInt128` elements, also inside structs.
 
-**"InvalidIRError: … Reason: unsupported use of double value"**: a kernel computes with
-`Float64`, e.g. because of a `Float64` argument or literal, or a function that converts to
-`Float64` internally. The stack trace under each reason points to where the value comes from.
-Pass `Float32` arguments and use `Float32` literals, even when compiler optimizations
-happen to eliminate a `Float64` intermediate.
+**An operation on `Float32` arrays is unexpectedly slow, or returns `Float64`**: a `Float64`
+value promoted the result, as in `a .* 2.0`. Metal.jl
+[emulates](../usage/array.md#Float64) `Float64` arithmetic, which is much slower. Write `2f0`
+or `Float32(x)` instead.
 
 ## Kernel compilation
 
