@@ -51,6 +51,9 @@ end
     _copyto!(dest, bc) # Keep it for ArrayConflict
 @inline Base.copyto!(dest::AbstractArray, bc::Broadcasted{<:MtlArrayStyle}) =
     _copyto!(dest, bc)
+# Leave sparse destinations to GPUArrays, whose method would be ambiguous with the above.
+Base.copyto!(dest::GPUArrays.GPUSparseArray, bc::Broadcasted{<:MtlArrayStyle}) =
+    Broadcast.materialize!(dest, bc)
 @inline function _copyto!(dest::AbstractArray, bc::Broadcasted)
     axes(dest) == axes(bc) || Broadcast.throwdm(axes(dest), axes(bc))
     isempty(dest) && return dest
