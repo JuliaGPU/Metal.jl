@@ -38,6 +38,26 @@ shtyp = MPSGraphShapedType(mpsh, Float32)
     @test allocated() - before < 25 * sizeof(A)
 end
 
+struct TestGraphKey
+    id::Int
+end
+MPSGraphs.build_graph(::TestGraphKey) =
+    MPSGraphs.CachedGraph(MPSGraph(), MPSGraphTensor[], MPSGraphTensor[])
+
+@testset "number of cached graphs" begin
+    # only the graphs that were used most recently are kept
+    limit = MPSGraphs.GRAPH_CACHE_SIZE
+    lookup(id) = MPSGraphs.cached_graph(TestGraphKey(id))
+    unused, used = lookup(1), lookup(2)
+    for id in 3:2limit
+        lookup(id)
+        lookup(2) === used || error("a graph that is in use was removed")
+    end
+    @test length(MPSGraphs.graph_cache) == limit
+    @test lookup(2) === used
+    @test lookup(1) !== unused
+end
+
 @testset "command buffers committed while encoding" begin
     # MPSGraph commits the command buffer it encodes into and continues with a new one by
     # itself when encoding large graphs (on an M1 with macOS 27, for the products we tried

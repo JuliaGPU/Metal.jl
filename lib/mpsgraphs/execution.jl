@@ -159,13 +159,15 @@ struct CachedGraph
     constants::Vector{MtlArray}
     # concurrent encoding of one graph is not documented to be safe
     lock::ReentrantLock
+    # when the graph was last looked up in `graph_cache`, protected by `graph_cache_lock`
+    last_use::Base.RefValue{Int}
 end
 
 function CachedGraph(graph::MPSGraph, inputs::Vector{MPSGraphTensor},
                      outputs::Vector{MPSGraphTensor};
                      constants::Vector{<:Pair{MPSGraphTensor}}=Pair{MPSGraphTensor,MtlArray}[])
     return CachedGraph(graph, [inputs; first.(constants)], outputs, last.(constants),
-                       ReentrantLock())
+                       ReentrantLock(), Ref(0))
 end
 
 """
@@ -178,9 +180,32 @@ function build_graph end
 
 const graph_cache = Dict{Any, CachedGraph}()
 const graph_cache_lock = ReentrantLock()
+const graph_cache_uses = Ref(0)     # number of lookups, protected by `graph_cache_lock`
+
+# Compiled graphs take about 1 MiB of memory each (0.9 MiB for small matrix products and FFTs
+# on an M1), so only keep the most recently used ones: programs that work with arrays of many
+# sizes would otherwise use more and more memory.
+const GRAPH_CACHE_SIZE = 256
+const graph_cache_removals = Ref(0) # protected by `graph_cache_lock`
 
 function cached_graph(key)
-    @lock graph_cache_lock get!(() -> build_graph(key), graph_cache, (device(), key))
+    collect_garbage = false
+    graph = @lock graph_cache_lock begin
+        graph = get!(() -> build_graph(key), graph_cache, (device(), key))
+        graph.last_use[] = (graph_cache_uses[] += 1)
+        if length(graph_cache) > GRAPH_CACHE_SIZE
+            oldest = argmin(entry -> last(entry).last_use[], graph_cache)
+            delete!(graph_cache, first(oldest))
+            graph_cache_removals[] += 1
+            collect_garbage = graph_cache_removals[] % GRAPH_CACHE_SIZE == 0
+        end
+        graph
+    end
+    # other tasks may still be using the graphs that were removed, so the garbage collector has
+    # to release them. it doesn't know how much memory they take, so may not run for a while.
+    # (building this many graphs takes much longer than collecting garbage)
+    collect_garbage && GC.gc(true)
+    return graph
 end
 
 """
