@@ -16,6 +16,7 @@ using .MPS: MPSMatrixLike, MPSVectorLike
 using BFloat16s
 
 using CEnum
+using GPUArrays: @uncached
 using GPUToolbox: @memoize
 using ObjectiveC, .Foundation, .Dispatch
 

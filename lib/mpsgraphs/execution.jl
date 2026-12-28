@@ -191,7 +191,11 @@ const graph_cache_removals = Ref(0) # protected by `graph_cache_lock`
 function cached_graph(key)
     collect_garbage = false
     graph = @lock graph_cache_lock begin
-        graph = get!(() -> build_graph(key), graph_cache, (device(), key))
+        graph = get!(graph_cache, (device(), key)) do
+            # the graph can outlive the caller's allocation cache, which would reuse the memory
+            # of its constants
+            @uncached build_graph(key)
+        end
         graph.last_use[] = (graph_cache_uses[] += 1)
         if length(graph_cache) > GRAPH_CACHE_SIZE
             oldest = argmin(entry -> last(entry).last_use[], graph_cache)

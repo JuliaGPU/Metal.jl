@@ -1,3 +1,4 @@
+using GPUArrays
 using .MPS: MPSShape
 using .MPSGraphs: MPSGraph, MPSGraphDevice, MPSGraphShapedType, MPSGraphExecutable,
                   MPSGraphExecutableSerializationDescriptor, MPSGraphTensor, MPSGraphTensorData,
@@ -56,6 +57,24 @@ MPSGraphs.build_graph(::TestGraphKey) =
     @test length(MPSGraphs.graph_cache) == limit
     @test lookup(2) === used
     @test lookup(1) !== unused
+end
+
+@testset "constants of cached graphs in an allocation cache" begin
+    A = MtlArray(Float32[1 2; 3 4])
+    # (values that other tests don't use, so that the graphs are built here)
+    scan() = Array(MPSGraphs.accumulate!(+, similar(A), A; dims=2, init=0.125f0))
+    reduction() = Array(MPSGraphs.reduce!(+, similar(A, 2, 1), A; init=0.125f0))
+    cache = GPUArrays.AllocCache()
+    GPUArrays.@cached cache begin
+        scan()
+        reduction()
+    end
+    # the cache hands out its memory again, which the graphs shouldn't be using
+    GPUArrays.@cached cache for _ in 1:8
+        fill!(MtlArray{Float32}(undef, 1), 1000f0)
+    end
+    @test scan() == [1.125 3.125; 3.125 7.125]
+    @test reduction() == [3.125; 7.125;;]
 end
 
 @testset "command buffers committed while encoding" begin
