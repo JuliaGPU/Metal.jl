@@ -10,6 +10,17 @@ technically breaking, such as stricter validation of previously invalid uses, co
 to unsupported behavior, or changes to support floors; those are labeled separately below.
 Patch releases are listed as subsections of the minor release they belong to.
 
+## v1.14 (unreleased)
+
+*New features*:
+
+- Sparse vectors, and sparse matrices in CSR, CSC and COO format. They support products with
+  dense and sparse arrays, broadcasting, reductions, indexing, and assembly from coordinates
+  with `sparse(I, J, V, m, n)`. `mtl(A)` and `adapt(MtlArray, A)` now keep host sparse arrays
+  sparse, where they used to return a dense array; `mtl` returns a `MtlSparseMatrixCSR` for a
+  `SparseMatrixCSC`. Use `MtlArray{Float32}(A)` to get a dense array. Requires GPUArrays 13
+  ([#982](https://github.com/JuliaGPU/Metal.jl/pull/982)).
+
 ## v1.13 (December 2026)
 
 Matrix multiplication was reworked: Metal.jl's own kernels now handle every shape, transpose

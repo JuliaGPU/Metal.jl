@@ -573,6 +573,10 @@ This is an opinionated GPU array adaptor, which may alter the element type `T` o
   `Float64` scalars to `Float32` via `adapt_structure`/`adapt_storage` dispatch.
 * For other `isbitstype(T)`, it makes a `MtlArray{T}`.
 
+Sparse arrays stay sparse: a `SparseVector` becomes a [`MtlSparseVector`](@ref) and a
+`SparseMatrixCSC` becomes a [`MtlSparseMatrixCSR`](@ref). Their values are converted by the
+same rules, and their indices are `Int32` if they fit.
+
 By contrast, `MtlArray(A)` never changes the element type.
 
 Uses Adapt.jl to act inside some wrapper structs.
