@@ -245,6 +245,14 @@ end
 # the derivative seen by the shadow that wasn't seeded
 gradient(mode, dy, dx) = Array(mode === Forward ? dy : dx)
 
+@testset "emulated Float64" begin
+    launch(y, x) = (@metal threads=4 square!(y, x); nothing)
+    xa = [1.0, 2.0, 3.0, 0.1]
+    @test differentiates(launch, Forward, xa)
+    # accumulating the gradient needs atomic additions
+    @test_broken differentiates(launch, Reverse, xa; fails_with=Metal.GPUCompiler.InvalidIRError)
+end
+
 @testset "kernel launches" begin
     xa = Float32[1, 2, 3, 4]
 

@@ -107,7 +107,7 @@ end
         test_output(typ(42), "42")
     end
 
-    for typ in (Float32,)
+    for typ in (Float32, Float64)
         test_output(typ(42), "42.000000")
     end
 

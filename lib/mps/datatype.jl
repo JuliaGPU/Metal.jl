@@ -15,3 +15,5 @@ for type in [
     @eval Base.convert(::Type{MPSDataType}, ::Type{$jltype}) = $(mpstype)
     @eval jl_mps_to_typ[$(mpstype)] = $jltype
 end
+Base.convert(::Type{MPSDataType}, @nospecialize(T::Type)) =
+    throw(ArgumentError("Metal Performance Shaders does not support element type $T"))
