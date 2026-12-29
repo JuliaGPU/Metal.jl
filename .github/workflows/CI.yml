@@ -1,12 +1,14 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-    tags: '*'
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  # TEMPORARY: doesn't run for pushes or pull requests while the tuning suites run on Buildkite
+  workflow_dispatch:
+  # push:
+  #   branches:
+  #     - main
+  #   tags: '*'
+  # pull_request:
+  #   types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
