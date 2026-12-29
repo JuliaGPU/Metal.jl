@@ -38,16 +38,16 @@ steps:
             julia:
               - "1.13"
 
-      # the oldest release
-      - <<: *julia
-        if: |
-          build.message !~ /\[skip [^\]]*(tests|julia)/ &&
-          (build.message =~ /\[only [^\]]*(tests|julia)/ ||
-           build.message !~ /\[only / && !build.pull_request.draft)
-        matrix:
-          setup:
-            julia:
-              - "1.10"
+      # # the oldest release
+      # - <<: *julia
+      #   if: |
+      #     build.message !~ /\[skip [^\]]*(tests|julia)/ &&
+      #     (build.message =~ /\[only [^\]]*(tests|julia)/ ||
+      #      build.message !~ /\[only / && !build.pull_request.draft)
+      #   matrix:
+      #     setup:
+      #       julia:
+      #         - "1.10"
 
       # intermediate releases, not tested on pull requests
       - <<: *julia

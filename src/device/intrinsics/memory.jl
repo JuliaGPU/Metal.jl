@@ -1,4 +1,44 @@
-export MtlThreadGroupArray
+export MtlThreadGroupArray, MtlDynamicThreadGroupArray
+
+"""
+    MtlThreadGroupArray(::Type{T}, dims)
+
+Create an array local to each threadgroup launched during kernel execution.
+"""
+@inline function MtlDynamicThreadGroupArray(::Type{T}, dims) where {T}
+    # len = prod(dims)
+    # NOTE: this relies on const-prop to forward the literal length to the generator.
+    #       maybe we should include the size in the type, like StaticArrays does?
+    ptr = emit_dynamic_threadgroup_memory(T)
+    MtlDeviceArray(dims, ptr)
+end
+
+# get a pointer to the dynamic threadgroup memory, whose length is set at launch time
+@llvmgenerated builder function emit_dynamic_threadgroup_memory(::Type{T}
+                                                                )::Core.LLVMPtr{T,AS.ThreadGroup} where {T}
+    T_ptr = convert(LLVMType, Core.LLVMPtr{T,AS.ThreadGroup})
+
+    # the global lives in the constant address space and holds the pointer to the threadgroup
+    # memory, which Metal binds to it (GPUCompiler emits it as an `air.global_binding`). with
+    # typed pointers, point to `T`, so that the binding describes the element type.
+    gv_typ = if supports_typed_pointers(LLVM.context())
+        LLVM.PointerType(convert(LLVMType, T), AS.ThreadGroup)
+    else
+        T_ptr
+    end
+    gv = GlobalVariable(current_module(builder), gv_typ, "dyn_threadgroup_memory",
+                        AS.Constant)
+    gv.linkage = LLVM.Linkage.Internal
+    gv.initializer = UndefValue(gv_typ)
+    gv.alignment = 8
+    gv.constant = true
+    gv.unnamed_addr = LLVM.UnnamedAddr.Global
+    gv.externally_initialized = true
+
+    ptr = load!(builder, gv_typ, gv)
+    gv_typ == T_ptr ? ptr : bitcast!(builder, ptr, T_ptr)
+end
+
 
 """
     MtlThreadGroupArray(T, dims)
