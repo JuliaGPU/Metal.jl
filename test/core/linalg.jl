@@ -900,8 +900,9 @@ end
             out[1] = tensor_extent(Metal.MtlInlineTensor(A))
             return
         end
-        @test_throws "escaped the kernel's stack" Metal.code_air(devnull, escaping_tensor,
-            Tuple{MtlDeviceVector{Int32, 1}, MtlDeviceMatrix{Float32, 1}}; kernel=true)
+        msg = "unsupported allocation of an object for a tensor that escaped the kernel's stack"
+        @test_throws msg @metal launch=false escaping_tensor(
+            MtlArray(Int32[0]), MtlArray(zeros(Float32, 4, 4)))
         ## the size of a descriptor depends on its rank
         function ranked_tensors(out, A)
             t1 = Metal.MtlInlineTensor(A, (256,))

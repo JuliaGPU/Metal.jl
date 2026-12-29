@@ -59,8 +59,6 @@ const EXCEPTION_INFO_OFFSETS = NamedTuple{fieldnames(ExceptionInfo_st)}(
     return
 end
 
-report_oom(sz) = return
-
 # GPUCompiler reports exceptions through these in jobs without a kernel state (see
 # `AbstractMetalCompilerParams`), which have no mailbox to report to: the thread that threw
 # just stops
@@ -78,12 +76,6 @@ struct KernelState
     # the table of throw sites of the launched kernel, which `exception_site` records along
     # with the site (see `exception_table_id`), or 0 if it has none
     exception_table::UInt32
-
-    # bump allocator buffer
-    #
-    # the first 4 bytes are an atomically-incremented counter; allocations
-    # start at offset 4 and continue until the buffer is exhausted.
-    malloc_buf::Core.LLVMPtr{UInt8, AS.Device}
 
     # device-side exception mailbox (`ExceptionInfo_st`)
     #

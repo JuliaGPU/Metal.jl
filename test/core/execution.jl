@@ -1,5 +1,6 @@
 import GPUToolbox
 using Metal.MTL: MTLIndirectCommandBufferDescriptor
+using StaticArrays: MVector
 
 dummy() = return
 
@@ -532,9 +533,8 @@ end
     state = Metal.KernelState(kernel; seed=UInt32(7))
     @test state.random_seed == 7
     resources = Metal.kernel_resources(kernel)
-    @test length(resources) == 2    # no relocation table
-    @test reinterpret(UInt64, state.malloc_buf) == UInt64(MTL.gpu_address(resources[1]))
-    @test reinterpret(UInt64, state.exception_info) == UInt64(MTL.gpu_address(resources[2]))
+    @test length(resources) == 1    # no relocation table
+    @test reinterpret(UInt64, state.exception_info) == UInt64(MTL.gpu_address(resources[1]))
     @test reinterpret(UInt64, state.reloc_table) == 0
 
     function logging_kernel()
@@ -877,10 +877,7 @@ end
     @test Array(b) == ones(Float32, 4)
 end
 
-@testset "bounds checks keep a local array off the device heap" begin
-    # the bounds error of a checked `MVector` access must not make the array escape: it
-    # would then be allocated on the device heap, which a large launch exhausts
-    using StaticArrays
+@testset "bounds checks on a local array" begin
     function local_array(out, ns)
         j = thread_position_in_grid_1d()
         s = MVector{16, Float32}(undef)
@@ -893,15 +890,83 @@ end
         return
     end
 
-    tt = Tuple{MtlDeviceVector{Float32, 1}, MtlDeviceVector{Int32, 1}}
-    @test !occursin("gc_pool_alloc", sprint(io->Metal.code_llvm(io, local_array, tt; kernel=true)))
-
     n = 32768
     ns = MtlArray(fill(Int32(16), n))
     out = Metal.zeros(Float32, n)
     @metal threads=256 groups=cld(n, 256) local_array(out, ns)
     synchronize()
     @test Array(out) == Float32[mod1(j, 16) for j in 1:n]
+end
+
+struct ScratchArrays
+    a::MVector{4,Float32}
+    b::MVector{4,Float32}
+    c::MVector{4,Float32}
+end
+# (weighted, so that reading one field instead of another gives a different result)
+@noinline scratch_sum(s::ScratchArrays, i::Int) = @inbounds s.a[i] + 2s.b[i] + 4s.c[i]
+@noinline scratch_array(x::Float32) = MVector{4,Float32}(x, x + 1f0, x + 2f0, x + 3f0)
+@noinline scratch_first(v::MVector{4,Float32}) = @inbounds v[1]
+
+@testset "objects in thread memory" begin
+    n = 256
+    src = MtlArray(Float32.(1:n))
+    dst = Metal.zeros(Float32, n)
+
+    # Loading a heap pointer from an aggregate used to lose its device address space.
+    function aggregate!(dst, src)
+        i = Int(thread_position_in_grid_1d())
+        x = @inbounds src[i]
+        s = ScratchArrays(scratch_array(x), scratch_array(2x), scratch_array(3x))
+        @inbounds dst[i] = scratch_sum(s, (i - 1) % 4 + 1)
+        return
+    end
+    @metal threads=n aggregate!(dst, src)
+    @test Array(dst) == Float32[17i + 7((i - 1) % 4) for i in 1:n]
+
+    # returned from a function, both live at once, and selected at run time
+    function select!(dst, src)
+        i = Int(thread_position_in_grid_1d())
+        x = @inbounds src[i]
+        a = scratch_array(x)
+        b = scratch_array(1000x)
+        t = (a, b)
+        @inbounds t[i % 2 + 1][1] = 0f0
+        @inbounds dst[i] = a[1] + b[1]
+        return
+    end
+    @metal threads=n select!(dst, src)
+    @test Array(dst) == Float32[isodd(i) ? i : 1000i for i in 1:n]
+
+    # The old 1 MiB heap ran out across launches, even when only one object was live.
+    function loop!(dst, src)
+        i = Int(thread_position_in_grid_1d())
+        x = @inbounds src[i]
+        acc = 0f0
+        for k in 1:100
+            acc += scratch_first(scratch_array(x + k))
+        end
+        @inbounds dst[i] = acc
+        return
+    end
+    for _ in 1:300
+        @metal threads=n loop!(dst, src)
+    end
+    @test Array(dst) == Float32[sum(i + k for k in 1:100) for i in 1:n]
+
+    # The previous iteration's object is still live when the next one is allocated.
+    function carried!(dst, src)
+        i = Int(thread_position_in_grid_1d())
+        v = scratch_array(@inbounds src[i])
+        for k in 1:i
+            w = scratch_array(Float32(k))
+            @inbounds w[1] += v[1]
+            v = w
+        end
+        @inbounds dst[i] = v[1]
+        return
+    end
+    @test_throws "may outlive the loop iteration" @metal launch=false carried!(dst, src)
 end
 
 @testset "exception reporting per debug level" begin

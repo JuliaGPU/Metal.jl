@@ -864,7 +864,7 @@ end
 # critical, so it doesn't need a Metal 4 implementation of its own.
 Base.@nospecializeinfer function launch_logging!(
         @nospecialize(kernel::HostKernel), gs::MTLSize, ts::MTLSize,
-        bq::BatchedCommandQueue, @nospecialize(args::Tuple), kernel_state, buf, exc)
+        bq::BatchedCommandQueue, @nospecialize(args::Tuple), kernel_state, exc)
     flush!(bq)
     queue = bq.queue
 
@@ -902,9 +902,8 @@ Base.@nospecializeinfer function launch_logging!(
         cce = MTLComputeCommandEncoder(cmdbuf)
         try
             MTL.set_function!(cce, kernel.pipeline)
-            # (only Metal 3 queues have a residency set with the scratch buffers)
+            # Only Metal 3 queues have a residency set with the exception mailbox.
             if !kernel.use_residency_sets || bq isa Metal4Queue
-                MTL.use!(cce, buf, MTL.ReadWriteUsage)
                 MTL.use!(cce, exc, MTL.ReadWriteUsage)
             end
             let reloc = kernel.reloc_table
@@ -935,24 +934,21 @@ Base.@nospecializeinfer function launch(
     check_launch(gs, ts, kernel.reqthreads, kernel.maxthreads, kernel.tgmem)
     dev = kernel.device
 
-    buf, buf_addr = malloc_buffer_and_gpu_address(dev)
     exc, exc_addr = exception_info_buffer_and_gpu_address(dev)
     reloc = kernel.reloc_table
-    state = make_kernel_state(kernel, buf_addr, exc_addr, launch_seed(kernel))
+    state = make_kernel_state(kernel, exc_addr, launch_seed(kernel))
 
     if kernel.loggingEnabled
-        return launch_logging!(kernel, gs, ts, bq, args, state, buf, exc)
+        return launch_logging!(kernel, gs, ts, bq, args, state, exc)
     end
 
-    # The kernel state holds GPU addresses to per-device scratch buffers (malloc bump
-    # allocator, exception mailbox) that aren't otherwise bound to the encoder. Declare
-    # them so Metal Shader Validation tracks the accesses instead of dropping them. The
-    # relocation table is per-kernel, so it cannot join the queue's residency set (which
-    # only holds the scratch buffers): declare it every launch.
+    # Shader Validation needs to know about buffers accessed by address through the
+    # kernel state. Only the exception mailbox belongs to the queue's residency set.
+    # The relocation table is specific to the kernel, so declare it on every launch.
     resources = if kernel.use_residency_sets
         reloc === nothing ? () : (reloc,)
     else
-        reloc === nothing ? (buf, exc) : (buf, exc, reloc)
+        reloc === nothing ? (exc,) : (exc, reloc)
     end
 
     op = MTL.profile_metadata[] === nothing ? nothing : kernel_operation(kernel, gs, ts)
@@ -964,12 +960,10 @@ end
 # kernels ran, breaking reproducibility of seeded host code)
 launch_seed(kernel::HostKernel) = kernel.device_rng ? Random.rand(UInt32) : UInt32(0)
 
-function make_kernel_state(kernel::HostKernel, buf_addr::UInt64, exc_addr::UInt64,
-                           seed::UInt32)
+function make_kernel_state(kernel::HostKernel, exc_addr::UInt64, seed::UInt32)
     reloc = kernel.reloc_table
     reloc_addr = reloc === nothing ? UInt64(0) : UInt64(MTL.gpu_address(reloc))
     KernelState(seed, kernel.exception_table,
-                reinterpret(Core.LLVMPtr{UInt8, AS.Device}, buf_addr),
                 reinterpret(Core.LLVMPtr{UInt8, AS.Device}, exc_addr),
                 reinterpret(Core.LLVMPtr{UInt64, AS.Device}, reloc_addr))
 end
@@ -1000,9 +994,8 @@ way, as they need Metal.jl to set up the logging state of their command buffer.
 function KernelState(kernel::HostKernel; seed::UInt32=launch_seed(kernel))
     kernel.loggingEnabled &&
         throw(ArgumentError("a kernel that logs can only be launched by Metal.jl"))
-    _, buf_addr = malloc_buffer_and_gpu_address(kernel.device)
     _, exc_addr = exception_info_buffer_and_gpu_address(kernel.device)
-    make_kernel_state(kernel, buf_addr, exc_addr, seed)
+    make_kernel_state(kernel, exc_addr, seed)
 end
 
 """
@@ -1014,10 +1007,9 @@ a residency set or with `useResource:usage:`. The buffers of the kernel's argume
 included.
 """
 function kernel_resources(kernel::HostKernel)
-    buf, _ = malloc_buffer_and_gpu_address(kernel.device)
     exc, _ = exception_info_buffer_and_gpu_address(kernel.device)
     reloc = kernel.reloc_table
-    return reloc === nothing ? (buf, exc) : (buf, exc, reloc)
+    return reloc === nothing ? (exc,) : (exc, reloc)
 end
 
 # check a launch configuration against the pipeline's limits (`reqthreads` all zeros when

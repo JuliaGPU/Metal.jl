@@ -157,7 +157,6 @@ function install_queue_residency!(queue::MTLCommandQueue, dev::MTLDevice)
         cached_resset === nothing || return cached_resset
     end
 
-    malloc_buf = malloc_buffer(dev)
     exc_buf = exception_info_buffer(dev)
 
     Base.@lock queue_residency_sets_lock begin
@@ -165,11 +164,10 @@ function install_queue_residency!(queue::MTLCommandQueue, dev::MTLDevice)
         cached_resset === nothing || return cached_resset
 
         desc = MTLResidencySetDescriptor()
-        desc.initialCapacity = 2
+        desc.initialCapacity = 1
         @label! desc "Metal scratch buffers"
 
         resset = MTLResidencySet(dev, desc)
-        MTL.add_allocation!(resset, malloc_buf)
         MTL.add_allocation!(resset, exc_buf)
         MTL.commit!(resset)
         MTL.add_residency_set!(queue, resset)
@@ -183,34 +181,3 @@ function install_queue_residency!(queue::MTLCommandQueue, dev::MTLDevice)
         return resset
     end
 end
-
-
-## dynamic-memory allocator buffer
-#
-# kernels that perform dynamic memory allocations bump-allocate out of a per-
-# device scratch buffer. the buffer is allocated lazily on first use, and its
-# counter is never reset; allocations are monotonic for the device's lifetime
-# (the bump-allocator-style design is intentional, see device/malloc.jl).
-#
-# 1 MB allows ~65k 16-byte boxes before exhaustion, plenty for the dead
-# throw-path boxing that motivates this.
-
-const MALLOC_BUF_SIZE = 1024 * 1024
-
-const device_malloc_bufs = Dict{MTLDevice, Tuple{MTLBuffer, UInt64}}()
-const device_malloc_lock = ReentrantLock()
-
-function malloc_buffer_and_gpu_address(dev::MTLDevice)
-    Base.@lock device_malloc_lock begin
-        get!(device_malloc_bufs, dev) do
-            buf = MTLBuffer(dev, MALLOC_BUF_SIZE; storage=SharedStorage)
-            buf.label = "Metal.jl device malloc heap"
-            # initialize the counter (first 4 bytes) to 4 so the first
-            # allocation lands past the counter itself
-            unsafe_store!(convert(Ptr{UInt32}, MTL.contents(buf)), UInt32(4))
-            (buf, UInt64(MTL.gpu_address(buf)))
-        end
-    end
-end
-
-malloc_buffer(dev::MTLDevice) = first(malloc_buffer_and_gpu_address(dev))

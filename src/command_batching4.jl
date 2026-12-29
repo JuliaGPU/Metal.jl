@@ -25,9 +25,8 @@ function device_residency(dev::MTLDevice)
     @label! desc "Metal.jl allocations"
     res = DeviceResidency(MTLResidencySet(dev, desc), ReentrantLock(), Set{UInt}(), false,
                           ArgumentScratch[])
-    # the per-device scratch buffers, which kernels access through their address. added
-    # before publishing the set, as kernels rely on them being resident.
-    add_resident!(res, malloc_buffer(dev))
+    # Kernels access the exception mailbox by address, so make it resident before
+    # publishing the set.
     add_resident!(res, exception_info_buffer(dev))
     commit_residency!(res)
 
