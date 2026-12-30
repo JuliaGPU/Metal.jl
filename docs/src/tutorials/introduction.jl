@@ -190,11 +190,16 @@ kernel(y_d, x_d; threads, groups)
 # julia> @metal threads=256 groups=cld(N, 256) gpu_add3!(y_d, x_d)
 #
 # julia> synchronize()
-# ERROR: KernelException: A BoundsError was thrown on device Apple M1: Out-of-bounds array access
-# For more details, run Julia with `-g2`, or launch the kernel with `@metal debug_level=2`
+# ERROR: KernelException: A BoundsError was thrown by thread 233×1×1 in threadgroup 4×1×1 on device Apple M1: Out-of-bounds array access
+# Stacktrace:
+#  [1] throw_boundserror at Metal/src/device/quirks.jl:61
+#  [2] checkbounds at ./abstractarray.jl:702
+#  [3] arrayref at Metal/src/device/array.jl:117
+#  [4] getindex at Metal/src/device/array.jl:204
+#  [5] gpu_add3! at ./none:3
 # ```
 #
-# The [Kernel programming](../usage/kernel.md) page explains how to get more detail, and how
+# The [Kernel programming](../usage/kernel.md) page explains what is reported, and how
 # to print values from a kernel while debugging.
 
 

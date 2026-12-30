@@ -219,22 +219,6 @@ julia> function kernel(a)
 
 julia> @metal kernel(Metal.zeros(Float32, 1)); synchronize()
 ERROR: KernelException: A BoundsError was thrown by thread 1×1×1 in threadgroup 1×1×1 on device Apple M1: Out-of-bounds array access
-For more details, run Julia with `-g2`, or launch the kernel with `@metal debug_level=2`
-```
-
-How much is reported depends on the debug level, which defaults to that of the Julia
-session (the `-g` flag) and can be set per launch with `@metal debug_level=...`:
-
-| Level | Reported |
-|---|---|
-| 0 | that an exception was thrown, and by which thread: `KernelException: An exception was thrown by thread 1×1×1 in threadgroup 1×1×1 on device Apple M1` |
-| 1 (default) | also the type and reason, for exceptions that Julia's runtime throws (bounds, domain, overflow and inexact errors, ...) |
-| 2 | also a stack trace |
-
-At level 2 (paths shortened):
-
-```
-ERROR: KernelException: A BoundsError was thrown by thread 1×1×1 in threadgroup 1×1×1 on device Apple M1: Out-of-bounds array access
 Stacktrace:
  [1] throw_boundserror at Metal/src/device/quirks.jl:61
  [2] checkbounds at ./abstractarray.jl:702
@@ -243,8 +227,19 @@ Stacktrace:
  [5] kernel at ./none:2
 ```
 
-The kernel only records which of its throw sites threw, so the debug level barely affects
-how fast kernels run, only what is known about their exceptions.
+How much is reported depends on the debug level, which defaults to that of the Julia
+session (the `-g` flag) and can be set per launch with `@metal debug_level=...`:
+
+| Level | Reported |
+|---|---|
+| 0 | that an exception was thrown, and by which thread: `KernelException: An exception was thrown by thread 1×1×1 in threadgroup 1×1×1 on device Apple M1` |
+| 1 (default) | also the type and reason, for exceptions that Julia's runtime throws (bounds, domain, overflow and inexact errors, ...), and a stack trace |
+| 2 | also which place it was, if the kernel can throw the same exception in several |
+
+The kernel doesn't record the stack trace, only what identifies it, so reporting it at level 1
+doesn't make kernels slower. At level 2, the kernel records which of the places that can throw
+did, which costs time for every check: on an M1, a kernel with 256 bounds-checked reads per
+thread takes 2.3 times as long.
 
 
 ## Compilation and caches

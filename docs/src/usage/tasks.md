@@ -105,7 +105,12 @@ synchronize()
 ```
 ```
 ERROR: KernelException: A BoundsError was thrown on device Apple M1: Out-of-bounds array access
-For more details, run Julia with `-g2`, or launch the kernel with `@metal debug_level=2`
+Stacktrace:
+ [1] throw_boundserror at Metal/src/device/quirks.jl:61
+ [2] checkbounds at ./abstractarray.jl:702
+ [3] arrayset at Metal/src/device/array.jl:150
+ [4] setindex! at Metal/src/device/array.jl:208
+ [5] oob at ./none:2
 ```
 
 The REPL waits at the end of every input, so there the error appears at the input that
