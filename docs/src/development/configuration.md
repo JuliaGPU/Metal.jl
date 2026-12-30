@@ -66,5 +66,5 @@ for the validation layers.
 
 ## Julia options
 
-Starting Julia with `-g2` adds a device stack trace to the exceptions that kernels throw
+Starting Julia with `-g2` makes the exceptions that kernels throw report the exact place
 (see [Errors and debug levels](@ref)), and enables `label_resources` by default.

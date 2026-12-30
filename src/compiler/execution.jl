@@ -48,7 +48,8 @@ process, the kernel has to check bounds itself, e.g., `i <= length(a) || return`
   `@fastmath` semantics to all floating-point code in the kernel, and compile it with
   Metal's fast-math mode.
 - `debug_level` (default: Julia's `-g` level): how much information is kept to report
-  device-side exceptions; `2` adds a backtrace.
+  device-side exceptions. At `0`, only that one was thrown; at `1`, also what and where; at
+  `2`, also which place it was if there are several, which can make kernels slower.
 - `opt_level` (default `2`): the optimization level, from `0` to `3`, independent of the
   host session's `-O` level.
 - `always_inline` (default `false`): inline every function called by the kernel.

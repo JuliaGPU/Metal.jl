@@ -924,14 +924,16 @@ end
     @test exc0.threadgroup == (1, 1, 1)
     @test isempty(exc0.backtrace)
 
-    # -g1: also the type and reason
+    # -g1: also the type and reason, and a stack trace, which reaches the kernel
     exc1 = throw_at(1, bounds_oob, Metal.zeros(Float32, 1))
     @test exc1.name == "BoundsError"
     @test exc1.reason == "Out-of-bounds array access"
     @test exc1.thread == (1, 1, 1)
-    @test isempty(exc1.backtrace)
+    @test endswith(first(exc1.backtrace)[1], "throw_boundserror")
+    @test last(exc1.backtrace)[1] == "bounds_oob"
     @test occursin("A BoundsError was thrown by thread 1×1×1 in threadgroup 1×1×1",
                    sprint(showerror, exc1))
+    @test occursin("Stacktrace:", sprint(showerror, exc1))
 
     # a throw that isn't overridden is reported with the name the compiler gives it
     excn = throw_at(1, nonquirk, Metal.zeros(Int32, 1), MtlArray(Int32[0]))
@@ -961,7 +963,20 @@ end
         @test exct.reason == "rational numerator is typemin"
     end
 
-    # -g2: adds a device stack trace, which reaches the kernel
+    # -g2: also which place it was, when there are several
+    function bounds_oob2(a, i)
+        a[i] = 1f0
+        a[i + 1] = 2f0
+        return
+    end
+    exc1 = throw_at(1, bounds_oob2, Metal.zeros(Float32, 1), 1)
+    @test last(exc1.backtrace)[1] == "multiple call sites"
+    @test all(caller -> last(caller).func == "bounds_oob2", exc1.site.callers)
+    @test occursin("To tell these apart", sprint(showerror, exc1))
+    exc2 = throw_at(2, bounds_oob2, Metal.zeros(Float32, 1), 1)
+    @test last(exc2.backtrace)[1] == "bounds_oob2"
+    @test isempty(exc2.site.callers)
+
     exc2 = throw_at(2, bounds_oob, Metal.zeros(Float32, 1))
     @test exc2.name == "BoundsError"
     @test exc2.reason == "Out-of-bounds array access"

@@ -20,6 +20,9 @@ Patch releases are listed as subsections of the minor release they belong to.
   sparse, where they used to return a dense array; `mtl` returns a `MtlSparseMatrixCSR` for a
   `SparseMatrixCSC`. Use `MtlArray{Float32}(A)` to get a dense array. Requires GPUArrays 13
   ([#982](https://github.com/JuliaGPU/Metal.jl/pull/982)).
+- Exceptions in kernels are reported with a device stack trace by default, instead of only at
+  debug level 2. If the kernel can throw the same exception in several places, the trace lists
+  up to four of them, and debug level 2 reports the exact one. Requires GPUCompiler 2.34.
 
 ## v1.13 (December 2026)
 

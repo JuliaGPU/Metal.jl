@@ -12,8 +12,10 @@ cannot throw to the host while executing, so the first exception is recorded, an
 the next [`synchronize`](@ref) or [`device_synchronize`](@ref) after the kernel finished.
 
 It has the position of the thread that threw. How much is known about the exception depends
-on the kernel's `debug_level` (see [`@metal`](@ref)): at level 1, the default, the type of
-exception and its reason; at level 2, also a device-side backtrace.
+on the kernel's `debug_level` (see [`@metal`](@ref)): from level 1, the default, the type of
+exception, its reason and a device-side backtrace. If the kernel can throw the same exception
+in several places, only level 2 reports which of them it was. `site` has the same details as
+reported by GPUCompiler, or is `nothing` at level 0.
 """
 struct KernelException <: Exception
     dev::MTLDevice
@@ -22,17 +24,18 @@ struct KernelException <: Exception
     thread::NTuple{3, UInt32}
     threadgroup::NTuple{3, UInt32}
     backtrace::Vector{Tuple{String, String, Int}}   # (function, file, line) per frame
+    site::Union{Nothing, GPUCompiler.ExceptionSite}
 end
 
 function KernelException(dev::MTLDevice, site::Union{Nothing, GPUCompiler.ExceptionSite},
                          thread::NTuple{3, UInt32}, threadgroup::NTuple{3, UInt32})
-    site === nothing && return KernelException(dev, "", "", thread, threadgroup, [])
+    site === nothing && return KernelException(dev, "", "", thread, threadgroup, [], nothing)
     backtrace = Tuple{String, String, Int}[(frame.func, frame.file, frame.line)
                                            for frame in site.frames]
-    return KernelException(dev, site.name, site.reason, thread, threadgroup, backtrace)
+    return KernelException(dev, site.name, site.reason, thread, threadgroup, backtrace, site)
 end
 
-# what isn't known is empty: the name and reason at debug level 0, the backtrace below 2
+# at debug level 0, only the position is known
 function Base.showerror(io::IO, err::KernelException)
     name = isempty(err.name) ? "exception" : err.name
     article = first(uppercase(name)) in ('A', 'E', 'I', 'O', 'U') ? "An" : "A"
@@ -42,15 +45,15 @@ function Base.showerror(io::IO, err::KernelException)
     print(io, " by thread $thread in threadgroup $threadgroup")
     print(io, " on device $(String(err.dev.name))")
     isempty(err.reason) || print(io, ": ", err.reason)
-    if isempty(err.backtrace)
-        print(io, "\nFor more details, run Julia with `-g2`, or launch the kernel with `@metal debug_level=2`")
-    else
-        print(io, "\nStacktrace:")
-        for (i, (func, file, line)) in enumerate(err.backtrace)
-            print(io, "\n [", i, "] ", func)
-            isempty(file) || print(io, " at ", file, ":", line)
-        end
+    if err.site === nothing
+        print(io, "\nFor more details, run Julia with `-g1`, or launch the kernel with `@metal debug_level=1`")
+        return
     end
+    GPUCompiler.show_backtrace(io, err.site)
+    # throw sites only have an id of their own at level 2
+    isempty(err.site.callers) ||
+        print(io, "\nTo tell these apart, run Julia with `-g2`, or launch the kernel with `@metal debug_level=2`")
+    return
 end
 
 
