@@ -1100,4 +1100,16 @@ end
     end
 end
 
+# with a 64-bit step or index, Julia 1.12+ checks the bounds of a `StepRange` using 128-bit
+# integers
+@testset "StepRange indexing with $I" for I in (Int32, Int64)
+    f(r, i) = checkbounds(Bool, r, i) ? r[i] : zero(eltype(r))
+    is = I[0, 1, 2, 3, 4, 5, typemin(I), typemax(I)]
+    for r in (1:2:8, 8:-3:1, 5:2:1, Int32(1):Int32(2):Int32(8), UInt64(1):UInt64(2):UInt64(8),
+              typemin(Int):1:typemax(Int), typemin(Int):typemax(Int):typemax(Int),
+              typemax(Int):typemin(Int):typemin(Int), typemax(Int8):typemin(Int8):typemin(Int8))
+        @test Array(map(f, MtlArray(fill(r, length(is))), MtlArray(is))) == f.(Ref(r), is)
+    end
+end
+
 end

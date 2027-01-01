@@ -111,11 +111,18 @@ end
     ρ, k
 end
 
-@static if VERSION >= v"1.12.0-DEV.1736" # Partially reverts JuliaLang/julia PR #56750
-    let BitInteger64 = Union{Int64,UInt64}
+# range.jl
+# With a 64-bit step or index, Base checks the bounds using 128-bit integers
+# (JuliaLang/julia#56750). Instead, compare how far element `i` and the last element are from
+# the first one. Only the former can exceed 64 bits, which `mulhi` detects.
+@static if VERSION >= v"1.12.0-DEV.1736"
+    let BitInteger64 = Base.BitInteger64
         @device_override function Base.checkbounds(::Type{Bool}, v::StepRange{<:BitInteger64, <:BitInteger64}, i::BitInteger64)
             @inline
-            return checkindex(Bool, eachindex(IndexLinear(), v), i)
+            start, stop = first(v) % UInt64, last(v) % UInt64
+            extent = step(v) > 0 ? stop - start : start - stop
+            stride, offset = unsigned(abs(step(v))) % UInt64, (i - oneunit(i)) % UInt64
+            return (0 < i) & !isempty(v) & iszero(mulhi(stride, offset)) & (stride * offset <= extent)
         end
     end
 end
